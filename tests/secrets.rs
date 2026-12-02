@@ -1106,3 +1106,31 @@ fn pin_code_findings_refuse_the_write_like_any_other() {
         "{err}"
     );
 }
+
+#[test]
+fn unterminated_private_key_runs_to_the_end_when_end_marker_is_glued_to_the_header() {
+    let s = "-----BEGIN PRIVATE KEY-----END X----- trailing";
+    assert_eq!(only(s).end, s.len());
+}
+
+#[test]
+fn prefixed_token_tolerates_seven_wrapper_chars_after_a_separator() {
+    let key = "AKIAZZZZZZZZZZZZZZZZ";
+    let s = format!("k={}{key}", "*".repeat(7));
+    let f = only(&s);
+    assert_eq!((f.kind, f.start, f.end), ("aws_access_key", 9, 29));
+}
+
+#[test]
+fn a_short_digit_group_is_not_mistaken_for_a_time() {
+    let s = "pin: 48 2917";
+    assert_eq!(pin(s), Some(span(s, "48 2917")));
+    assert!(pin("pin a b c d e 1:234 123456").is_none());
+    assert!(pin("pin a b c d e a:15 123456").is_none());
+}
+
+#[test]
+fn a_digit_run_ends_at_the_last_digit_of_a_wrapped_group() {
+    let s = "pin: 48 *2917*";
+    assert_eq!(pin(s), Some(span(s, "48 *2917")));
+}

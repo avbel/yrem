@@ -65,9 +65,7 @@ fn dismissed_note(note: Option<String>) -> String {
 fn without_values(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len());
     let mut chars = msg.chars();
-    let hide_first_tick =
-        msg.starts_with("unknown field `") || msg.starts_with("unknown variant `");
-    let mut ticks = 0;
+    let mut hide_tick = msg.starts_with("unknown field `") || msg.starts_with("unknown variant `");
     while let Some(c) = chars.next() {
         match c {
             '"' => {
@@ -82,8 +80,8 @@ fn without_values(msg: &str) -> String {
                     }
                 }
             }
-            '`' if hide_first_tick && ticks == 0 => {
-                ticks += 1;
+            '`' if hide_tick => {
+                hide_tick = false;
                 out.push_str("`…`");
                 for q in chars.by_ref() {
                     if q == '`' {
@@ -1000,4 +998,34 @@ fn read_stdin() -> Result<String> {
         .read_to_string(&mut s)
         .map_err(|e| Error::Invalid(format!("reading stdin: {e}")))?;
     Ok(s.trim_end().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_values;
+
+    #[test]
+    fn quoted_values_are_elided_through_escapes_up_to_the_closing_quote() {
+        assert_eq!(
+            without_values(r#"invalid type: string "a\"b secret", expected u32 at "x""#),
+            r#"invalid type: string "…", expected u32 at "…""#
+        );
+    }
+
+    #[test]
+    fn only_the_first_backticked_name_of_an_unknown_field_is_elided() {
+        assert_eq!(
+            without_values("unknown field `secret`, expected one of `a`, `b`"),
+            "unknown field `…`, expected one of `a`, `b`"
+        );
+        assert_eq!(
+            without_values("unknown variant `secret`, expected `a` or `b`"),
+            "unknown variant `…`, expected `a` or `b`"
+        );
+    }
+
+    #[test]
+    fn backticks_stay_when_the_message_is_not_an_unknown_name() {
+        assert_eq!(without_values("missing field `rid`"), "missing field `rid`");
+    }
 }

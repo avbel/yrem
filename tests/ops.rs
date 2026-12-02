@@ -3628,19 +3628,45 @@ async fn a_cascade_cut_short_after_the_correction_queues_the_forgets() {
         .await
         .unwrap();
     assert_eq!(out["cascade_queued"], json!(["a", "b"]), "{out}");
-    let ops: Vec<String> = queue
+    let ops: Vec<(String, Option<String>)> = queue
         .pending()
         .into_iter()
         .map(|(_, e)| match e {
-            OutboxEntry::Forget { args } => args.rid,
+            OutboxEntry::Forget { args } => (args.rid, args.reason),
             other => panic!("{other:?}"),
         })
         .collect();
+    let reason = Some(s("redacted"));
     assert_eq!(
         ops,
-        ["a", "b"],
+        [(s("a"), reason.clone()), (s("b"), reason)],
         "the correction itself is never queued again"
     );
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_correct_that_lands_sends_the_queued_writes() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct").json(json!({"rid": "r2"})),
+        Step::post("/v1/remember").json(json!({"rid": "q"})),
+    ]);
+    let queue = outbox("correct-flush");
+    queue
+        .push(&OutboxEntry::Remember {
+            request: RememberRequest {
+                text: s("Releases ship on Tuesdays"),
+                ..RememberRequest::default()
+            },
+        })
+        .unwrap();
+    let out = app(&srv)
+        .with_outbox(Some(queue.clone()))
+        .correct(correct_args())
+        .await
+        .unwrap();
+    assert_eq!(out["outbox_sent"], 1, "{out}");
+    assert!(queue.is_empty());
     srv.assert_done();
 }
 

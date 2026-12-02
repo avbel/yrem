@@ -28,6 +28,8 @@ struct Tok<'a> {
 const TRAILING: [char; 7] = ['.', ',', ';', ':', '!', '?', ')'];
 
 /// Wrapper characters (markdown, table pipes, zero-width marks) tolerated before a token body.
+/// The scan takes this many characters including the first alphanumeric one, so at most
+/// `MAX_WRAPPER - 1` wrapper characters are skipped.
 const MAX_WRAPPER: usize = 8;
 
 impl<'a> Tok<'a> {
@@ -475,21 +477,22 @@ struct Slot {
 
 /// Byte offset of the first `=` / `:` whose key segment names a credential.
 ///
-/// A key segment starts after the previous `? & / # = :`, which keeps the scan linear.
+/// A key segment starts at the previous `? & / # = :`, which keeps the scan linear. The delimiter
+/// stays in the segment: it is not alphanumeric, so it never changes whether the key ends in a keyword.
 fn credential_sep(raw: &str) -> Option<(usize, bool)> {
     let mut key_start = 0;
     let mut query = false;
     for (p, c) in raw.char_indices() {
         match c {
             '?' | '&' => {
-                key_start = p + 1;
+                key_start = p;
                 query = true;
             }
             '/' | '#' | '=' | ':' => {
                 if matches!(c, '=' | ':') && is_credential_name(&raw[key_start..p]) {
                     return Some((p, query));
                 }
-                key_start = p + 1;
+                key_start = p;
                 query = false;
             }
             _ => {}
@@ -623,5 +626,20 @@ fn high_entropy(toks: &[Tok], hits: &mut Vec<Hit>, claimed: &Claimed) {
                 end: range.end,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Claimed;
+
+    #[test]
+    fn touching_ranges_do_not_overlap() {
+        let mut claimed = Claimed::default();
+        claimed.claim(5..10);
+        assert!(!claimed.overlaps(&(0..5)));
+        assert!(!claimed.overlaps(&(10..15)));
+        assert!(claimed.overlaps(&(4..6)));
+        assert!(claimed.overlaps(&(9..12)));
     }
 }
