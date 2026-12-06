@@ -20,6 +20,10 @@ pub enum Error {
     /// 503, timeouts and unreachable servers.
     #[error("server unavailable: {0}")]
     Unavailable(String),
+    /// 429 or 503 admission rejection (the body carries `retry_after_ms`): the server is up but
+    /// at a concurrency cap, so it is not worth treating as down.
+    #[error("server busy: {0}")]
+    Busy(String),
     /// Any other non-2xx status.
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
@@ -57,7 +61,7 @@ impl Error {
             Self::Invalid(_) => 2,
             Self::Auth { .. } => 3,
             Self::Unsupported { .. } => 4,
-            Self::Unavailable(_) => 5,
+            Self::Unavailable(_) | Self::Busy(_) => 5,
             Self::PartialCorrect { .. } => 6,
             Self::Sensitive { .. } => 7,
             Self::NotFound(_)
@@ -72,7 +76,7 @@ impl Error {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Quota(_) | Self::Unavailable(_) | Self::Transport(_) => true,
+            Self::Quota(_) | Self::Unavailable(_) | Self::Busy(_) | Self::Transport(_) => true,
             Self::Http { status, .. } => *status >= 500,
             _ => false,
         }

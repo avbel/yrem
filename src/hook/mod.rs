@@ -26,11 +26,11 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::client::Client;
+use crate::client::{Client, ThinkRequest};
 use crate::config::{Config, Overrides};
 use crate::error::Error;
+use crate::ops::SessionStartArgs;
 use crate::ops::{App, Outbox, RecallArgs, SessionCaptureArgs, SessionEndArgs};
-use crate::ops::{SessionStartArgs, ThinkArgs};
 use crate::output;
 use crate::secrets;
 use gate::Gate;
@@ -41,6 +41,12 @@ use state::{Kind, Store};
 const CANDIDATES: u32 = 10;
 /// What reading the sources of merged candidates may take; a prompt must not wait on it.
 const LINEAGE_BUDGET: Duration = Duration::from_secs(3);
+/// Floors for prompts that carry little of their own meaning. In one week (2026-12) 27 of 109
+/// injections fired on messages queued while a turn was running ("go on", "do cleanup"), most
+/// of them noise; suggested replies taken as is ("go on") say nothing to search for.
+const QUEUED_MIN_SIMILARITY: f64 = 0.65;
+const SHORT_PROMPT_WORDS: usize = 6;
+const SHORT_MIN_SIMILARITY: f64 = 0.60;
 /// A memory injected in this project within the last day comes back only when it matches
 /// at least this well.
 const COOLDOWN_BYPASS_SIMILARITY: f64 = 0.65;
@@ -49,6 +55,14 @@ const CAPTURE_CHARS: usize = 6000;
 /// Per-request timeout for capture and session end; the whole capture is bounded below.
 const CAPTURE_REQUEST: Duration = Duration::from_secs(10);
 const CAPTURE_BUDGET: Duration = Duration::from_secs(45);
+const PRIVATE_MARKERS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "ssh-ed25519 ",
+    "ssh-rsa ",
+    "ecdsa-sha2-",
+];
 /// A line whose best stored match is at least this similar is already in memory.
 const DUPLICATE_SIMILARITY: f64 = 0.92;
 
@@ -207,7 +221,11 @@ async fn run_attached(
         None => settings.namespace.clone(),
     };
     let headless = is_headless(&env, &input);
-    let gate = settings.gate.clone().with_project(project.clone());
+    let gate = settings
+        .gate
+        .clone()
+        .with_project(project.clone())
+        .with_now(now_secs());
     let hook = Hook {
         overrides,
         harness,
@@ -303,6 +321,9 @@ impl Hook<'_> {
 
     async fn session_start(&self) -> anyhow::Result<Option<String>> {
         self.store.sweep();
+        if let Some(project) = &self.project {
+            self.store.set_project(self.session(), project);
+        }
         let app = self.app(Duration::from_secs(8))?;
         let track = async {
             if self.settings.track_session && self.harness.ends_sessions() && !self.headless {
@@ -366,6 +387,12 @@ impl Hook<'_> {
         if self.repeats_prompt() {
             return Ok(None);
         }
+        let source = self.prompt_source();
+        if source.as_deref() == Some("suggestion_accepted") {
+            return Ok(None);
+        }
+        let queued = source.as_deref() == Some("queued");
+        let short = query.split_whitespace().count() < SHORT_PROMPT_WORDS;
         let app = self.app(Duration::from_secs(5))?;
         let resp = app
             .recall(RecallArgs {
@@ -383,6 +410,7 @@ impl Hook<'_> {
             .into_iter()
             .flatten()
             .filter(|h| self.gate.reject(h).is_none())
+            .filter(|h| self.clears_prompt_floor(h, queued, short))
             .collect();
         self.gate.prioritize(&mut candidates);
         let mut vetter = Vetter::new(
@@ -413,6 +441,29 @@ impl Hook<'_> {
             }
         }
         Ok(render::recall_text(&hits))
+    }
+
+    /// Whether `hit` reaches the floor of a prompt queued mid-turn (every hit) or a short one
+    /// (semantic hits; a project hit backed by keyword agreement is precise enough).
+    fn clears_prompt_floor(&self, hit: &Value, queued: bool, short: bool) -> bool {
+        let cosine = gate::similarity(hit).unwrap_or(0.0);
+        if queued && cosine < QUEUED_MIN_SIMILARITY {
+            return false;
+        }
+        !short || cosine >= SHORT_MIN_SIMILARITY || self.gate.passes_by_keyword(hit)
+    }
+
+    /// How Claude Code says the prompt arrived, read from its transcript.
+    fn prompt_source(&self) -> Option<String> {
+        if self.harness != Harness::Claude {
+            return None;
+        }
+        let path = self
+            .input
+            .transcript_path
+            .as_deref()
+            .filter(|p| !p.is_empty())?;
+        transcript::prompt_source(Path::new(path), self.input.prompt.as_deref()?)
     }
 
     /// Whether this is another model call of a turn already recalled for. Antigravity says so
@@ -455,7 +506,11 @@ impl Hook<'_> {
             }
         }
         if self.settings.think {
-            app.think(ThinkArgs {}).await?;
+            let req = ThinkRequest {
+                run_consolidation: Some(self.settings.consolidate),
+                ..ThinkRequest::default()
+            };
+            app.client.think(&req).await?;
         }
         Ok(())
     }
@@ -471,6 +526,11 @@ impl Hook<'_> {
             return Ok(());
         }
         let sid = self.session();
+        // The project the session started in: by session end its working directory may have
+        // moved to a scratch directory, which put 20 captures of one week in `default`.
+        let Some(namespace) = self.store.project(sid).or_else(|| self.project.clone()) else {
+            return Ok(());
+        };
         let deadline = Instant::now() + CAPTURE_BUDGET;
         let fresh: Vec<(String, String)> = self
             .user_lines()
@@ -484,6 +544,7 @@ impl Hook<'_> {
         let mut size = 0;
         for (hash, line) in fresh {
             if line.len() >= CAPTURE_CHARS
+                || looks_private(&line)
                 || !secrets::scan(&Value::String(line.clone())).is_empty()
             {
                 let _ = self.store.claim(sid, Kind::Captured, &hash);
@@ -492,7 +553,7 @@ impl Hook<'_> {
             if size + line.len() >= CAPTURE_CHARS || Instant::now() >= deadline {
                 break;
             }
-            if self.already_stored(app, &line).await? {
+            if self.already_stored(app, &line, &namespace).await? {
                 let _ = self.store.claim(sid, Kind::Captured, &hash);
             } else if self.store.claim(sid, Kind::Captured, &hash) {
                 size += line.len() + 1;
@@ -510,7 +571,7 @@ impl Hook<'_> {
         let sent = app
             .session_capture(SessionCaptureArgs {
                 summary,
-                namespace: self.project.clone(),
+                namespace: Some(namespace),
                 ..SessionCaptureArgs::default()
             })
             .await;
@@ -537,12 +598,12 @@ impl Hook<'_> {
 
     /// Whether `line` is already in memory. An unreachable server stops the capture; any
     /// other failure counts as "not stored".
-    async fn already_stored(&self, app: &App, line: &str) -> crate::Result<bool> {
+    async fn already_stored(&self, app: &App, line: &str, namespace: &str) -> crate::Result<bool> {
         let resp = app
             .recall(RecallArgs {
                 query: render::clip(line, query::QUERY_CHARS),
                 top_k: Some(1),
-                namespace: self.project.clone(),
+                namespace: Some(namespace.to_owned()),
                 skip_reinforce: true,
                 ..RecallArgs::default()
             })
@@ -554,10 +615,30 @@ impl Hook<'_> {
                 .and_then(|r| r.first())
                 .and_then(gate::similarity)
                 .is_some_and(|s| s >= DUPLICATE_SIMILARITY)),
-            Err(e @ Error::Unavailable(_)) => Err(e),
+            Err(e @ (Error::Unavailable(_) | Error::Busy(_))) => Err(e),
             Err(_) => Ok(false),
         }
     }
+}
+
+/// What a captured line must not carry even when the secret guard passes it: an IPv4 address,
+/// an SSH public key, or a mention of a password (where one is kept, how to log in). One week
+/// of captures (2026-12) stored a VPS address next to its root-password file and an
+/// ssh-ed25519 key.
+fn looks_private(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    PRIVATE_MARKERS.iter().any(|m| lower.contains(m))
+        || line
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .any(is_ipv4)
+}
+
+fn is_ipv4(word: &str) -> bool {
+    let parts: Vec<&str> = word.trim_matches('.').split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
 }
 
 fn rid(hit: &Value) -> &str {

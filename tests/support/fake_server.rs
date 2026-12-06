@@ -60,7 +60,7 @@ impl Step {
     /// The answer to the duplicate check a single `remember` makes before it writes.
     pub fn no_duplicate() -> Self {
         Self::post("/v1/recall")
-            .body(|b| b["top_k"] == 1 && b["skip_reinforce"] == true)
+            .body(|b| b["top_k"] == 5 && b["skip_reinforce"] == true)
             .json(serde_json::json!({"results": []}))
     }
     pub fn status(mut self, s: u16) -> Self {

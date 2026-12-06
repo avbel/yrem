@@ -307,6 +307,33 @@ async fn recall_returns_snippets_unless_full() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn recall_and_correct_take_the_argument_names_agents_guess() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["top_k"] == 3 && b["expand_entities"] == false)
+            .json(json!({"results": []})),
+    ]);
+    let c = client(&srv.url).await;
+    let tools = c.list_all_tools().await.unwrap();
+    let props = |name: &str| {
+        tools.iter().find(|t| t.name == name).unwrap().input_schema["properties"].clone()
+    };
+    assert_eq!(props("recall")["limit"]["description"], "Same as `top_k`.");
+    assert!(props("recall").get("expand_entities").is_some());
+    assert_eq!(
+        props("correct")["text"]["description"],
+        "Same as `new_text`."
+    );
+    let r = c
+        .call_tool(params("recall", json!({"query": "x", "limit": 3})))
+        .await
+        .unwrap();
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    srv.assert_done();
+    c.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn recall_description_points_at_memory_get() {
     let srv = FakeServer::start(vec![]);
     let c = client(&srv.url).await;
@@ -503,6 +530,29 @@ async fn discover_era() {
         "{list}"
     );
     let _: JsonObject = serde_json::from_value(list["result"].clone()).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_discover_era_client_is_named_from_the_request_meta() {
+    let srv = FakeServer::start(vec![
+        Step::no_duplicate(),
+        Step::post("/v1/remember")
+            .body(|b| b["metadata"]["harness"] == "claude")
+            .json(json!({"rid": "r1"})),
+    ]);
+    let mut raw = Raw::spawn(&srv.url);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    raw.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"_meta": meta, "name": "remember",
+                   "arguments": {"text": "Billing owns the invoice service"}}}))
+        .await;
+    let call = raw.response(1).await;
+    assert_eq!(call["result"]["isError"], false, "{call}");
+    srv.assert_done();
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -11,6 +11,7 @@ pub mod ops;
 pub mod output;
 pub mod secrets;
 pub mod time;
+pub mod topic;
 
 use std::process::ExitCode;
 

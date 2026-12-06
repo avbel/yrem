@@ -314,16 +314,21 @@ fn superseded_and_excluded_rows_are_not_eligible() {
 #[test]
 fn project_hits_come_first_in_server_order() {
     let g = gate(Some("fluidd"));
-    let (a, b, c, d) = (
+    let (a, b, c, d, e) = (
         hit("sui", "a", &[]),
         hit("fluidd", "b", &[]),
-        hit("sui", "c Fluidd", &[]),
+        hit("default", "c Fluidd", &[]),
         hit("sui", "d", &[]),
+        hit("ai-skills", "e Fluidd", &[]),
     );
-    let mut hits = vec![&a, &b, &c, &d];
+    let mut hits = vec![&a, &b, &c, &d, &e];
     g.prioritize(&mut hits);
     let texts: Vec<&str> = hits.iter().map(|h| h["text"].as_str().unwrap()).collect();
-    assert_eq!(texts, ["b", "c Fluidd", "a", "d"]);
+    assert_eq!(
+        texts,
+        ["b", "c Fluidd", "a", "d", "e Fluidd"],
+        "naming the project counts only for rows without a namespace of their own"
+    );
     let mut same = vec![&a, &d];
     gate(None).prioritize(&mut same);
     assert_eq!(same[0]["text"], "a");
@@ -726,4 +731,132 @@ fn query_safety_for_stored_text() {
     ] {
         assert!(!query::is_safe(bad), "{bad}");
     }
+}
+
+#[test]
+fn an_old_state_line_needs_a_close_match() {
+    let g = gate(Some("fluidd")).with_now(NOW);
+    let line = |text: &str, days: f64, cos: &str, meta: Value| {
+        let mut h = hit("fluidd", text, &[&cosine(cos)]);
+        h["created_at"] = json!(NOW - days * DAY);
+        h["metadata"] = meta;
+        h
+    };
+    let deploy = "Fluidd prod deploy 2026-11-05 ~14:00 UTC: all services at de28423";
+    assert_eq!(
+        g.reject(&line(deploy, 20.0, "0.60", json!({}))),
+        Some("stale")
+    );
+    assert_eq!(g.reject(&line(deploy, 20.0, "0.66", json!({}))), None);
+    assert_eq!(
+        g.reject(&line(deploy, 3.0, "0.55", json!({}))),
+        None,
+        "a recent state line is current"
+    );
+    // NOW is 2027-01-15T08:00:00Z: a correction a day earlier makes the row current again.
+    assert_eq!(
+        g.reject(&line(
+            deploy,
+            20.0,
+            "0.60",
+            json!({"corrected_at": "2027-01-14T08:00:00Z"})
+        )),
+        None
+    );
+    let rule = "Fluidd task rule (user, 2026-11-13 on #367): don't create new tasks";
+    assert_eq!(
+        g.reject(&line(rule, 20.0, "0.55", json!({}))),
+        None,
+        "rules do not age"
+    );
+    assert_eq!(
+        gate(Some("fluidd")).reject(&line(deploy, 20.0, "0.60", json!({}))),
+        None,
+        "without a clock nothing is stale"
+    );
+}
+
+#[test]
+fn the_briefing_keeps_only_the_newest_state_line_per_topic() {
+    let in_project = vec![
+        rec(
+            "d3",
+            "fluidd",
+            "Fluidd prod deploy 2026-12-04 ~16:03 UTC: at 6de7a092",
+            1.0,
+        ),
+        rec(
+            "d2",
+            "fluidd",
+            "Fluidd prod deploy 2026-12-03 ~11:45 UTC: at c8f81ae7",
+            2.0,
+        ),
+        rec(
+            "r1",
+            "fluidd",
+            "Fluidd task rule (user, 2026-11-13): reuse tasks",
+            3.0,
+        ),
+        rec(
+            "p1",
+            "fluidd",
+            "Fluidd preprod 2026-11-16: main at a79a2328",
+            4.0,
+        ),
+        rec(
+            "d1",
+            "fluidd",
+            "Fluidd prod deploy 2026-11-19 07:42 UTC: at cad00f2c",
+            5.0,
+        ),
+    ];
+    let picked = decisions::select(&[], &in_project, &gate(Some("fluidd")), 5, 0, NOW, &[]);
+    assert_eq!(rids(&picked), ["d3", "r1", "p1"]);
+}
+
+#[test]
+fn a_corrected_state_line_wins_its_topic_though_it_keeps_its_old_date() {
+    let mut corrected = rec(
+        "old",
+        "fluidd",
+        "Fluidd prod deploy 2026-12-05 ~09:00 UTC: at 11aa22bb",
+        30.0,
+    );
+    corrected["metadata"] = json!({"corrected_at": "2027-01-15T07:00:00Z"});
+    let in_project = vec![
+        rec(
+            "mid",
+            "fluidd",
+            "Fluidd prod deploy 2026-12-03 ~11:45 UTC: at c8f81ae7",
+            2.0,
+        ),
+        corrected,
+    ];
+    let picked = decisions::select(&[], &in_project, &gate(Some("fluidd")), 5, 0, NOW, &[]);
+    assert_eq!(rids(&picked), ["old"]);
+}
+
+#[test]
+fn a_corrected_state_line_keeps_its_topic_in_a_busy_briefing() {
+    let mut corrected = rec(
+        "old",
+        "fluidd",
+        "Fluidd prod deploy 2026-12-05 ~09:00 UTC: at 11aa22bb",
+        20.0,
+    );
+    corrected["metadata"] = json!({"corrected_at": "2027-01-15T07:00:00Z"});
+    let mut in_project = vec![
+        rec(
+            "mid",
+            "fluidd",
+            "Fluidd prod deploy 2026-12-03 ~11:45 UTC: at c8f81ae7",
+            2.0,
+        ),
+        corrected,
+    ];
+    for (i, age) in [3.0, 4.0, 5.0, 6.0, 7.0, 8.0].into_iter().enumerate() {
+        in_project.push(rec(&format!("n{i}"), "fluidd", "Fluidd note", age));
+    }
+    let picked = decisions::select(&[], &in_project, &gate(Some("fluidd")), 5, 0, NOW, &[]);
+    assert_eq!(rids(&picked), ["old", "n0", "n1", "n2", "n3"]);
 }

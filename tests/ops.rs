@@ -2688,7 +2688,7 @@ async fn remember_warns_about_a_near_duplicate_and_still_writes() {
     let srv = FakeServer::start(vec![
         Step::post("/v1/recall")
             .body(move |b| {
-                b["top_k"] == 1
+                b["top_k"] == 5
                     && b["skip_reinforce"] == true
                     && b["namespace"] == "payments"
                     && b["query"].as_str().unwrap() == query.chars().take(1_000).collect::<String>()
@@ -2856,6 +2856,76 @@ async fn recall_sends_skip_reinforce_only_when_asked() {
     })
     .await
     .unwrap();
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn recall_expands_entities_only_when_asked() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["expand_entities"] == false)
+            .json(json!({"results": []})),
+        Step::post("/v1/recall")
+            .body(|b| b["expand_entities"] == true)
+            .json(json!({"results": []})),
+    ]);
+    let a = app(&srv);
+    a.recall(RecallArgs {
+        query: s("q"),
+        ..RecallArgs::default()
+    })
+    .await
+    .unwrap();
+    a.recall(RecallArgs {
+        query: s("q"),
+        expand_entities: true,
+        ..RecallArgs::default()
+    })
+    .await
+    .unwrap();
+    srv.assert_done();
+}
+
+fn admission_rejection() -> Value {
+    json!({"error": "expanded-recall capacity exhausted", "reason": "capacity", "retry_after_ms": 200})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_busy_expanded_recall_retries_once_without_expansion() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["expand_entities"] == true)
+            .status(503)
+            .json(admission_rejection()),
+        Step::post("/v1/recall")
+            .body(|b| b["expand_entities"] == false)
+            .json(json!({"results": [{"rid": "r1", "text": "t"}]})),
+        Step::post("/v1/recall")
+            .status(503)
+            .json(admission_rejection()),
+    ]);
+    let a = app(&srv);
+    let out = a
+        .recall(RecallArgs {
+            query: s("q"),
+            expand_entities: true,
+            ..RecallArgs::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["results"][0]["rid"], "r1");
+    assert_eq!(out["expansion_skipped"], "server busy");
+    let err = a
+        .recall(RecallArgs {
+            query: s("q"),
+            ..RecallArgs::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Busy(_)),
+        "a plain recall has nothing to fall back to: {err:?}"
+    );
     srv.assert_done();
 }
 
@@ -3764,4 +3834,100 @@ async fn without_an_outbox_an_unavailable_server_is_an_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remember_warns_when_it_logs_a_topic_already_stored() {
+    let older = |rid: &str, text: &str, cosine: f64| json!({"rid": rid, "text": text, "why_retrieved": [format!("semantically similar ({cosine})")]});
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["top_k"] == 5)
+            .json(json!({"results": [
+                older("launch", "Fluidd public launch decided on 2026-11-23 for 2026-11-25", 0.74),
+                older("prev", "Fluidd prod deploy 2026-12-03 ~11:45 UTC: at c8f81ae7", 0.84),
+            ]})),
+        Step::post("/v1/remember").json(json!({"rid": "new"})),
+        Step::post("/v1/recall").json(json!({"results": [
+            older("prev", "Fluidd prod deploy 2026-12-03 ~11:45 UTC: at c8f81ae7", 0.65),
+        ]})),
+        Step::post("/v1/remember").json(json!({"rid": "new2"})),
+    ]);
+    let a = app(&srv);
+    let write = |text: &str| RememberArgs {
+        text: Some(s(text)),
+        namespace: Some(s("fluidd")),
+        ..RememberArgs::default()
+    };
+    let out = a
+        .remember(write(
+            "Fluidd prod deploy 2026-12-04 ~16:03 UTC: at 6de7a092",
+        ))
+        .await
+        .unwrap();
+    let w = out["warnings"].as_array().unwrap();
+    assert_eq!(w.len(), 1, "{w:?}");
+    let w = w[0].as_str().unwrap();
+    assert!(
+        w.contains("prev") && w.contains("fluidd prod deploy") && w.contains("correct"),
+        "{w}"
+    );
+    let out = a
+        .remember(write(
+            "Fluidd prod deploy 2026-12-05 ~09:00 UTC: at 11aa22bb",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        out.get("warnings").is_none(),
+        "0.65 is under the 0.70 floor: {out}"
+    );
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_desc_listing_pages_by_cursor_not_offset() {
+    let srv = FakeServer::start(vec![
+        Step::get("/v1/memories?limit=3&order=desc&since_rid=r3")
+            .json(json!({"records": [], "next_cursor": null, "limit": 3})),
+    ]);
+    let a = app(&srv);
+    a.memory_list(MemoryListArgs {
+        limit: Some(3),
+        desc: true,
+        cursor: Some(s("r3")),
+        ..MemoryListArgs::default()
+    })
+    .await
+    .unwrap();
+    let err = a
+        .memory_list(MemoryListArgs {
+            desc: true,
+            offset: Some(3),
+            ..MemoryListArgs::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(ref m) if m.contains("--cursor")),
+        "{err:?}"
+    );
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_refused_for_capacity_is_queued_too() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall").json(json!({"results": []})),
+        Step::post("/v1/remember")
+            .status(503)
+            .json(json!({"error": "busy", "reason": "capacity", "retry_after_ms": 200})),
+    ]);
+    let queue = outbox("busy-write");
+    let out = app(&srv)
+        .with_outbox(Some(queue))
+        .remember(remember("Releases ship on Tuesdays"))
+        .await
+        .unwrap();
+    assert_eq!(out["queued"], true, "{out}");
+    srv.assert_done();
 }

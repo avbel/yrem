@@ -51,6 +51,10 @@ pub struct Settings {
     pub gate: Gate,
     pub capture: bool,
     pub think: bool,
+    /// Let the session-end `think` merge memories. Off: no server filter keeps auto-captured
+    /// prompts out of a merge, and a merge is labelled `source=user` (30 of 44 merges in one week
+    /// were made only of captured prompts; one buried a curated fact).
+    pub consolidate: bool,
     pub track_session: bool,
 }
 
@@ -111,9 +115,11 @@ impl Settings {
                     })
                     .unwrap_or_default(),
                 project: None,
+                now: None,
             },
             capture: flag("CAPTURE", false),
             think: flag("THINK", true),
+            consolidate: flag("CONSOLIDATE", false),
             track_session: flag("TRACK_SESSION", true),
         }
     }

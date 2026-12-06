@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::client::RememberRequest;
 use crate::hook::gate::similarity;
 use crate::hook::render::clip;
+use crate::topic;
 
 const SNIPPET_CHARS: usize = 300;
 const LONG_TEXT_CHARS: usize = 1_500;
@@ -65,8 +66,38 @@ pub(super) fn length_warnings(texts: &[&str], batch: bool) -> Vec<String> {
         .collect()
 }
 
+/// A stored dated state line on the same topic, at least this similar, is likely what the
+/// new text updates. Deploy logs of one environment matched each other at 0.72-0.84.
+const SAME_TOPIC_SIMILARITY: f64 = 0.70;
+/// Stored memories compared with a text being written.
+pub(super) const SIMILAR_CANDIDATES: u32 = 5;
+
+/// Warnings for `text` from the nearest stored memories, best first: one that is nearly the
+/// same text, else one that logs the same dated topic (an update written as a new row).
+pub(super) fn similar_warnings(text: &str, hits: &[Value]) -> Vec<String> {
+    if let Some(duplicate) = hits.first().and_then(duplicate_warning) {
+        return vec![duplicate];
+    }
+    topic::dated_topic(text)
+        .and_then(|key| hits.iter().find_map(|h| same_topic_warning(h, &key)))
+        .into_iter()
+        .collect()
+}
+
+fn same_topic_warning(hit: &Value, key: &str) -> Option<String> {
+    let cosine = similarity(hit).filter(|s| *s >= SAME_TOPIC_SIMILARITY)?;
+    let stored = topic::dated_topic(hit.get("text")?.as_str()?)?;
+    let rid = hit.get("rid")?.as_str().filter(|r| !r.is_empty())?;
+    (stored == key).then(|| {
+        format!(
+            "memory {rid} logs the same topic (\"{key}\", cosine {cosine:.2}): if this replaces \
+             it, use correct on {rid} instead of adding a row"
+        )
+    })
+}
+
 /// Warning for a recall hit that is nearly the text being written.
-pub(super) fn duplicate_warning(hit: &Value) -> Option<String> {
+fn duplicate_warning(hit: &Value) -> Option<String> {
     let cosine = similarity(hit).filter(|s| *s >= DUPLICATE_SIMILARITY)?;
     let rid = hit.get("rid")?.as_str().filter(|r| !r.is_empty())?;
     Some(format!(

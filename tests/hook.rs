@@ -378,8 +378,8 @@ mod units {
     #[test]
     fn transcript_cleaning_edges() {
         assert_eq!(
-            clean("why does <system-reminder> show up here"),
-            Some("why does <system-reminder> show up here.".to_owned()),
+            clean("the <system-reminder> tag shows up here"),
+            Some("the <system-reminder> tag shows up here.".to_owned()),
             "an unclosed span is left as written"
         );
         assert_eq!(
@@ -388,7 +388,52 @@ mod units {
         );
         assert_eq!(
             clean("Is the deploy frozen today?"),
-            Some("Is the deploy frozen today?".into())
+            None,
+            "a question is not a fact"
+        );
+        assert_eq!(
+            clean("why 576 is blocked? can we run it on my NAS now"),
+            None
+        );
+        assert_eq!(
+            clean("The deploy is frozen today"),
+            Some("The deploy is frozen today.".into())
+        );
+        for rule in [
+            "When deploying to prod always run the migration script first",
+            "When I say ship it I mean deploy to preprod",
+            "Will is the designer on the payments team",
+            "What matters most for billing is p99 latency",
+        ] {
+            assert_eq!(
+                clean(rule),
+                Some(format!("{rule}.")),
+                "a rule that opens with a question word"
+            );
+        }
+        assert_eq!(
+            clean("Is the deploy frozen today"),
+            None,
+            "a question without its mark"
+        );
+        for question in [
+            "why is CI red on main",
+            "how is the deploy going",
+            "why was the release reverted",
+        ] {
+            assert_eq!(clean(question), None, "{question}");
+        }
+        for fact in [
+            "Will owns the billing service",
+            "How to deploy: run make deploy from the repo root",
+            "Could be wrong but the API key rotates monthly",
+        ] {
+            assert_eq!(clean(fact), Some(format!("{fact}.")), "{fact}");
+        }
+        assert_eq!(
+            clean("Read .task-536.brief.md in this directory and reply DONE <sha>"),
+            None,
+            "a dot inside a file name does not end the sentence"
         );
         assert_eq!(clean("Resume directly from where you left off"), None);
     }

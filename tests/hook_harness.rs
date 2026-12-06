@@ -93,6 +93,13 @@ impl Env {
         let ev = json!({"session_id": "s1", "cwd": cwd, "transcript_path": self.transcript()});
         self.hook("pre-compact", harness, &ev);
     }
+
+    /// A git repository named `payments`: capture needs a project.
+    fn repo(&self) -> PathBuf {
+        let repo = self.dir.join("payments");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        repo
+    }
 }
 
 fn capture_steps() -> Vec<Step> {
@@ -112,7 +119,7 @@ fn capture_is_stamped_with_the_hook_harness() {
     for harness in ["claude", "codex", "antigravity"] {
         let srv = FakeServer::start(capture_steps());
         let env = Env::new(&srv.url, harness);
-        env.capture(harness, &env.dir);
+        env.capture(harness, &env.repo());
         assert_eq!(captured(&srv)["metadata"], json!({"harness": harness}));
     }
 }
@@ -121,7 +128,7 @@ fn capture_is_stamped_with_the_hook_harness() {
 fn plain_plugins_name_themselves_through_the_environment() {
     let srv = FakeServer::start(capture_steps());
     let env = Env::new(&srv.url, "plain-env").set("YREM_HARNESS", "opencode");
-    env.capture("plain", &env.dir);
+    env.capture("plain", &env.repo());
     assert_eq!(captured(&srv)["metadata"], json!({"harness": "opencode"}));
 }
 
@@ -129,7 +136,7 @@ fn plain_plugins_name_themselves_through_the_environment() {
 fn plain_without_a_name_sends_no_metadata() {
     let srv = FakeServer::start(capture_steps());
     let env = Env::new(&srv.url, "plain-bare");
-    env.capture("plain", &env.dir);
+    env.capture("plain", &env.repo());
     assert!(captured(&srv).get("metadata").is_none());
 }
 
@@ -156,15 +163,19 @@ fn the_home_namespace_can_be_renamed() {
 }
 
 #[test]
-fn a_directory_below_home_has_no_project() {
-    let srv = FakeServer::start(capture_steps());
+fn a_directory_below_home_has_no_project_and_captures_nothing() {
+    let srv = FakeServer::start(vec![]);
     let env = Env::new(&srv.url, "home-below");
     let home = env.home();
     let below = home.join("notes");
     std::fs::create_dir_all(&below).unwrap();
     let env = env.set("HOME", home.to_str().unwrap());
     env.capture("claude", &below);
-    assert!(captured(&srv).get("namespace").is_none());
+    srv.assert_done();
+    assert!(
+        srv.requests().is_empty(),
+        "without a project a capture would land in `default`"
+    );
 }
 
 #[test]

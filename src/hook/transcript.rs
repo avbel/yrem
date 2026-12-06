@@ -11,6 +11,9 @@ use serde_json::Value;
 
 /// Only the tail of a long transcript is read.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Tail read to find how the prompt being submitted arrived; Claude Code writes the user record
+/// before it runs the prompt hook.
+const PROMPT_TAIL_BYTES: u64 = 256 * 1024;
 const MIN_LINE_CHARS: usize = 12;
 
 /// Harness bookkeeping that arrives as a user turn. None of it is something the user said.
@@ -46,6 +49,8 @@ const META_PREFIXES: &[&str] = &[
     // A subagent's hand-back arrives as a prompt; the text is the agent's, not the user's.
     "Another Claude session sent a message",
     "<agent-message",
+    // An agent-team lead's brief to a teammate.
+    "<teammate-message",
     // Probes and review briefs other tools send through the same prompt path; measured as the
     // top harness text among recall queries.
     "Reply with the single word",
@@ -149,6 +154,42 @@ const REQUEST_VERBS: &[&str] = &[
     "verify",
     "wait",
     "write",
+    // Added after a week of captures (2026-12) kept "reply DONE <sha>", "collect all data for
+    // Alexandre", "do any checks you can do now".
+    "answer",
+    "collect",
+    "connect",
+    "do",
+    "enable",
+    "extend",
+    "get",
+    "put",
+    "replace",
+    "reply",
+    "return",
+    "save",
+    "sync",
+];
+/// A sentence opening with one of these asks something even without its `?`; a question is not
+/// a fact. "When", "what" and "who" open definitions too ("When I say ship it I mean deploy to
+/// preprod"), so they count only with a `?`.
+const QUESTION_WORDS: &[&str] = &["how", "why", "is", "are", "does", "did"];
+/// These open a question only before a pronoun ("can we run it", "could you check"); "Will owns
+/// the billing service", "Could be wrong but …" are statements.
+const MODALS: &[&str] = &["can", "could", "would", "will", "shall"];
+const PRONOUNS: &[&str] = &["i", "we", "you", "it", "they", "he", "she", "this", "that"];
+/// Words that make a question-shaped sentence a rule ("Is never deployed on Fridays"). Weaker
+/// rule words (`is`, `was`) are how questions are phrased ("why is CI red on main").
+const STRONG_RULE_MARKERS: &[&str] = &[
+    "never",
+    "always",
+    "must",
+    "should",
+    "only",
+    "forbidden",
+    "means",
+    "every",
+    "each",
 ];
 /// Words of a rule or a fact; a sentence with one is kept even when it opens with a verb.
 const RULE_MARKERS: &[&str] = &[
@@ -185,10 +226,10 @@ const USER_REQUEST: (&str, &str) = ("<USER_REQUEST>", "</USER_REQUEST>");
 /// Cleaned user lines, oldest first, from the transcript at `path`.
 #[must_use]
 pub fn user_lines(path: &Path) -> Vec<String> {
-    if is_headless_session(path) {
+    if is_headless_session(path) || is_briefed_session(path) {
         return Vec::new();
     }
-    let Some(raw) = read_tail(path) else {
+    let Some(raw) = read_tail(path, MAX_BYTES) else {
         return Vec::new();
     };
     let records: Vec<Value> = raw
@@ -200,6 +241,49 @@ pub fn user_lines(path: &Path) -> Vec<String> {
         .filter_map(user_text)
         .filter_map(|t| clean(&t))
         .collect()
+}
+
+/// Whether the session's first prompt only points at a brief file ("Read .task-536.brief.md
+/// and carry it out exactly"): a worker started by another agent, whose later prompts are that
+/// agent's too. Its prompts are not captured; the briefing and recall still run.
+fn is_briefed_session(path: &Path) -> bool {
+    let head = read_head(path);
+    let first = head
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find_map(|r| user_text(&r));
+    first.is_some_and(|t| {
+        let t = t.trim_start().to_lowercase();
+        t.starts_with("read ") && t.contains("carry it out")
+    })
+}
+
+/// How `prompt` arrived, from Claude Code's `promptSource`: `typed`, `suggestion_accepted` (a
+/// suggested reply taken as is), `system`, or `queued` (sent while a turn was running).
+///
+/// Claude Code writes a typed prompt or an accepted suggestion before it runs the prompt hook,
+/// and a queued one after (34 ms to 2.7 s later in real transcripts). So the newest prompt
+/// record names the prompt's source only when it holds the same text; when it holds another
+/// prompt, this one is still queued. `None` when the transcript records no prompt source
+/// (older Claude Code, other harnesses) within its tail.
+#[must_use]
+pub fn prompt_source(path: &Path, prompt: &str) -> Option<String> {
+    let raw = read_tail(path, PROMPT_TAIL_BYTES)?;
+    let newest = raw
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find(|r| {
+            r.get("type").and_then(Value::as_str) == Some("user") && r.get("promptSource").is_some()
+        })?;
+    let source = newest.get("promptSource")?.as_str()?.to_owned();
+    let typed = |t: &str| strip_harness(t).unwrap_or_else(|| collapse(t));
+    let prompt = typed(prompt);
+    // The record may carry more than the hook's prompt: an "[Image #1]" placeholder, an editor
+    // block in front of what was typed.
+    let same =
+        user_text(&newest).is_some_and(|t| !prompt.is_empty() && typed(&t).ends_with(&prompt));
+    Some(if same { source } else { "queued".to_owned() })
 }
 
 /// Whether the transcript's first records say the session is machine-driven.
@@ -278,15 +362,61 @@ fn unwrap_queued(text: &str) -> String {
     out
 }
 
-/// Whether every sentence of `text` asks for work ("commit and push", "check why CI failed.
-/// deploy to preprod"): an instruction for this session, not a fact for the next one.
+/// Whether every sentence of `text` asks for work or asks a question ("commit and push",
+/// "check why CI failed. deploy to preprod", "why is 576 blocked?"): an instruction for this
+/// session, not a fact for the next one.
 fn is_request_only(text: &str) -> bool {
-    let mut sentences = text
-        .split(['.', '!', '?', ';', ',', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .peekable();
-    sentences.peek().is_some() && sentences.all(is_request)
+    let sentences = sentences(text);
+    !sentences.is_empty()
+        && sentences
+            .iter()
+            .all(|(s, question)| *question || is_question(s) || is_request(s))
+}
+
+/// Sentences of `text` with whether each ended in `?`. A `.` ends a sentence only before
+/// whitespace or the end, so "Read …/brief.md and carry it out" stays one sentence.
+fn sentences(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next_is_space = chars.peek().is_none_or(|(_, n)| n.is_whitespace());
+        let ends = match c {
+            '!' | '?' | ';' | ',' | '\n' => true,
+            '.' => next_is_space,
+            _ => false,
+        };
+        if ends {
+            out.push((text[start..i].trim(), c == '?'));
+            start = i + c.len_utf8();
+        }
+    }
+    out.push((text[start..].trim(), false));
+    out.retain(|(s, _)| !s.is_empty());
+    out
+}
+
+/// A sentence without `?` that opens with a question word ("why is CI red on main"), unless a
+/// strong rule word follows or it is a heading ("How to deploy: run make deploy").
+fn is_question(sentence: &str) -> bool {
+    if sentence.contains(':') {
+        return false;
+    }
+    let lower = sentence.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+        .collect();
+    let opens = match words.as_slice() {
+        [first, second, ..] if MODALS.contains(first) => PRONOUNS.contains(second),
+        [first, ..] => QUESTION_WORDS.contains(first),
+        [] => false,
+    };
+    opens
+        && !words
+            .iter()
+            .skip(1)
+            .any(|w| STRONG_RULE_MARKERS.contains(w))
 }
 
 /// A sentence that starts with a work verb ("commit it", "please check the logs"), is only
@@ -373,9 +503,17 @@ fn strip_spans(text: &str, tag: &str) -> String {
 }
 
 /// Sessions whose "user" turns are machine-written briefs: SDK-driven Claude Code runs,
+/// agent-team teammates (`teamName` on their records; the lead's own transcript has none),
 /// `codex exec`, and Codex subagents (spawned workers, guardian reviews), whose parent
 /// thread decides what is worth remembering.
 fn is_headless(record: &Value) -> bool {
+    if record
+        .get("teamName")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return true;
+    }
     if record
         .get("entrypoint")
         .and_then(Value::as_str)
@@ -504,10 +642,10 @@ fn read_head(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn read_tail(path: &Path) -> Option<String> {
+fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(MAX_BYTES);
+    let start = len.saturating_sub(max_bytes);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;

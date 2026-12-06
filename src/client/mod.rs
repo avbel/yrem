@@ -336,6 +336,7 @@ pub(crate) fn map_status(op: &str, status: StatusCode, body: &str) -> Error {
     match status.as_u16() {
         s @ (401 | 403) => Error::Auth { status: s, message },
         404 => Error::NotFound(message),
+        429 | 503 if json.get("retry_after_ms").is_some() => Error::Busy(message),
         429 => Error::Quota(message),
         501 if let Some(operation) = json["operation"].as_str() => Error::Unsupported {
             operation: operation.to_owned(),

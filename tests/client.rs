@@ -49,6 +49,14 @@ async fn status_to_error_table() {
         matches!(err_for(503, json!({"error": "ro"})).await, Error::Unavailable(m) if m == "ro")
     );
     assert!(matches!(
+        err_for(503, json!({"error": "full", "reason": "capacity", "retry_after_ms": 200})).await,
+        Error::Busy(m) if m == "full"
+    ));
+    assert!(matches!(
+        err_for(429, json!({"error": "full", "retry_after_ms": 200})).await,
+        Error::Busy(_)
+    ));
+    assert!(matches!(
         err_for(500, json!({"x": 1})).await,
         Error::Http { status: 500, ref body } if body.contains("\"x\"")
     ));
@@ -323,6 +331,7 @@ fn exit_codes_and_retryable() {
             false,
         ),
         (Error::Unavailable("x".into()), 5, true),
+        (Error::Busy("x".into()), 5, true),
         (partial(Error::NotFound("x".into())), 6, false),
         (Error::NotFound("x".into()), 1, false),
         (Error::Quota("x".into()), 1, true),

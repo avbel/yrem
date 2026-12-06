@@ -18,9 +18,9 @@ pub use outbox::{Claim as OutboxClaim, Entry as OutboxEntry, Outbox};
 
 use crate::client::{
     AsOfRequest, CaptureRequest, ClaimRequest, ClaimsQuery, Client, ConflictsQuery, CorrectRequest,
-    DigestQuery, ForgetRequest, GapsQuery, MemoriesQuery, RecallRequest, RelateRequest,
-    RememberRequest, ResolveRequest, SessionEndRequest, SessionStartRequest, SurfaceRequest,
-    TasksQuery, TemporalQuery, ThinkRequest, TriggersQuery,
+    DigestQuery, ForgetRequest, GapsQuery, MemoriesQuery, RecallRequest, RecallResponse,
+    RelateRequest, RememberRequest, ResolveRequest, SessionEndRequest, SessionStartRequest,
+    SurfaceRequest, TasksQuery, TemporalQuery, ThinkRequest, TriggersQuery,
 };
 use crate::error::{Error, Result};
 use crate::output::shape;
@@ -212,7 +212,7 @@ impl App {
                 guard("remember", args.force, &req)?;
                 let mut warnings = view::length_warnings(&[&req.text], false);
                 if !args.force && req.idempotency_key.is_none() && !view::is_sensitive(&req) {
-                    warnings.extend(self.duplicate_warning(&req).await);
+                    warnings.extend(self.similar_warnings(&req).await);
                 }
                 // With a key from the first attempt on, a write that landed before its answer
                 // timed out is not stored twice when the outbox sends it again.
@@ -263,20 +263,23 @@ impl App {
         }
     }
 
-    /// The nearest stored memory when it is almost the same text. Never fails the write: a
-    /// recall that errors just means no warning.
-    async fn duplicate_warning(&self, req: &RememberRequest) -> Option<String> {
+    /// Warnings from the nearest stored memories (a near-duplicate, or an older line on the same
+    /// dated topic). Never fails the write: a recall that errors just means no warning.
+    async fn similar_warnings(&self, req: &RememberRequest) -> Vec<String> {
         let found = self
             .recall(RecallArgs {
                 query: req.text.chars().take(view::DUPLICATE_QUERY_CHARS).collect(),
-                top_k: Some(1),
+                top_k: Some(view::SIMILAR_CANDIDATES),
                 namespace: Some(req.namespace.clone().unwrap_or_else(|| "default".into())),
                 skip_reinforce: true,
                 ..RecallArgs::default()
             })
-            .await
-            .ok()?;
-        view::duplicate_warning(found.get("results")?.as_array()?.first()?)
+            .await;
+        let hits = found
+            .ok()
+            .and_then(|f| f.get("results").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        view::similar_warnings(&req.text, &hits)
     }
 
     pub async fn recall(&self, mut args: RecallArgs) -> Result<Value> {
@@ -316,9 +319,10 @@ impl App {
             source: None,
             include_superseded: None,
             skip_reinforce: args.skip_reinforce.then_some(true),
+            expand_entities: Some(args.expand_entities),
             time_window: window.map(|w| w.as_unix()),
         };
-        let mut resp = self.client.recall(&req).await?;
+        let (mut resp, expansion_skipped) = self.recall_or_without_expansion(req).await?;
         let hits = &mut resp.results;
         let mut counts = Map::new();
         let mut count = |key: &str, n: usize| {
@@ -369,8 +373,29 @@ impl App {
         let mut out = serde_json::to_value(&resp).map_err(|e| Error::Decode(e.to_string()))?;
         if let Value::Object(o) = &mut out {
             o.extend(counts);
+            if expansion_skipped {
+                o.insert("expansion_skipped".into(), "server busy".into());
+            }
         }
         Ok(shape(out))
+    }
+
+    /// Sends `req`; an expanded recall the server rejects for capacity is sent once more without
+    /// expansion. The flag says whether that happened.
+    async fn recall_or_without_expansion(
+        &self,
+        req: RecallRequest,
+    ) -> Result<(RecallResponse, bool)> {
+        match self.client.recall(&req).await {
+            Err(Error::Busy(_)) if req.expand_entities == Some(true) => {
+                let cheap = RecallRequest {
+                    expand_entities: Some(false),
+                    ..req
+                };
+                Ok((self.client.recall(&cheap).await?, true))
+            }
+            answer => Ok((answer?, false)),
+        }
     }
 
     /// `recall` as the MCP tool answers it: 300-character snippets unless `full`.
@@ -467,7 +492,7 @@ impl App {
 
     /// Queues forgetting `sources` after `err`, or returns `err` when it cannot.
     fn queue_forgets(&self, err: Error, sources: &[String], reason: &str) -> Result<()> {
-        let (Error::Unavailable(_), Some(outbox)) = (&err, &self.outbox) else {
+        let (Error::Unavailable(_) | Error::Busy(_), Some(outbox)) = (&err, &self.outbox) else {
             return Err(err);
         };
         let entries: Vec<OutboxEntry> = sources
@@ -489,10 +514,11 @@ impl App {
         })
     }
 
-    /// Keeps `entries` in the outbox when `err` says the server is unavailable; any other
-    /// error, or no outbox, is returned as it is.
+    /// Keeps `entries` in the outbox when `err` says the server is unavailable or busy; any
+    /// other error, or no outbox, is returned as it is.
     fn queue(&self, err: Error, entries: &[OutboxEntry]) -> Result<Value> {
-        let (Error::Unavailable(why), Some(outbox)) = (&err, &self.outbox) else {
+        let (Error::Unavailable(why) | Error::Busy(why), Some(outbox)) = (&err, &self.outbox)
+        else {
             return Err(err);
         };
         if let Err(e) = outbox.push_all(entries) {
@@ -745,6 +771,12 @@ impl App {
     }
 
     pub async fn memory_list(&self, args: MemoryListArgs) -> Result<Value> {
+        // The server ignores `offset` on a structural listing and answers page one again.
+        if args.desc && args.offset.is_some_and(|o| o > 0) {
+            return Err(Error::Invalid(
+                "--offset does not page a --desc listing: pass the previous answer's next_cursor as --cursor".into(),
+            ));
+        }
         let q = MemoriesQuery {
             namespace: args.namespace,
             domain: args.domain,
@@ -754,6 +786,7 @@ impl App {
             limit: args.limit,
             offset: args.offset,
             order: args.desc.then(|| "desc".to_owned()),
+            since_rid: args.cursor,
         };
         Ok(shape(self.client.memories(&q).await?))
     }
@@ -930,6 +963,7 @@ fn temporal_query(args: TemporalListArgs) -> TemporalQuery {
 fn worth_keeping(e: &Error) -> bool {
     match e {
         Error::Unavailable(_)
+        | Error::Busy(_)
         | Error::Transport(_)
         | Error::Quota(_)
         | Error::Auth { .. }

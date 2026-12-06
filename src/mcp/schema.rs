@@ -21,6 +21,25 @@ pub fn compact_schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
     }
 }
 
+/// [`compact_schema`] plus an `alias` property mirroring `field` for each pair. Clients check
+/// arguments against the schema before sending, so an alias serde accepts is useless unless the
+/// schema declares it too.
+#[must_use]
+pub fn compact_schema_with_aliases<T: JsonSchema + 'static>(
+    aliases: &[(&str, &str)],
+) -> Arc<JsonObject> {
+    let mut schema = compact_schema::<T>().as_ref().clone();
+    if let Some(Value::Object(props)) = schema.get_mut("properties") {
+        for (alias, field) in aliases {
+            if let Some(Value::Object(mut def)) = props.get(*field).cloned() {
+                def.insert("description".into(), format!("Same as `{field}`.").into());
+                props.insert((*alias).into(), Value::Object(def));
+            }
+        }
+    }
+    Arc::new(schema)
+}
+
 /// Applies the compaction in place, recursively.
 pub fn compact(v: &mut Value) {
     match v {

@@ -163,6 +163,21 @@ impl Store {
         }
     }
 
+    /// Records the session's project the first time it is known, so later hooks use it even
+    /// after the session's working directory has moved (`/private/tmp`, a scratchpad).
+    pub fn set_project(&self, session: &str, project: &str) {
+        if let Some(p) = self.file(session, "project") {
+            let _ = create_new(&p, project.as_bytes());
+        }
+    }
+
+    /// The project recorded by [`Store::set_project`].
+    #[must_use]
+    pub fn project(&self, session: &str) -> Option<String> {
+        let text = fs::read_to_string(self.file(session, "project")?).ok()?;
+        Some(text.trim().to_owned()).filter(|p| !p.is_empty())
+    }
+
     /// Claims the right to open the tracked server session (once per harness session).
     #[must_use]
     pub fn claim_tracking(&self, session: &str) -> bool {

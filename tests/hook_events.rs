@@ -517,7 +517,9 @@ fn capture_sends_new_user_lines_once_and_skips_stored_ones() {
             .body(|b| b["summary"] == "Carol is on call this week.\n")
             .json(json!({"count": 1})),
     ]);
-    let env = Env::new(&srv.url, "capture").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "capture")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let user = |t: &str| json!({"type": "user", "message": {"role": "user", "content": t}});
     let lines = vec![
         user("We deploy on Fridays"),
@@ -563,7 +565,9 @@ fn capture_reads_codex_rollouts_and_plain_turns() {
             .body(|b| b["summary"] == "Billing owns the invoice service!\n")
             .json(json!({})),
     ]);
-    let env = Env::new(&srv.url, "codex").set("YREM_HOOK_CAPTURE", "true");
+    let env = Env::new(&srv.url, "codex")
+        .set("YREM_HOOK_CAPTURE", "true")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let item = |role: &str, text: &str| {
         json!({"type": "response_item", "payload": {"type": "message", "role": role,
                "content": [{"type": "input_text", "text": text}]}})
@@ -604,7 +608,9 @@ fn capture_skips_request_copies_and_reads_queued_messages() {
             })
             .json(json!({})),
     ]);
-    let env = Env::new(&srv.url, "blob").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "blob")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let queued = |prompt: &str, mode: &str, kind: &str| {
         json!({"type": "attachment", "attachment": {"type": "queued_command", "prompt": prompt,
                "commandMode": mode, "origin": {"kind": kind}}})
@@ -656,7 +662,9 @@ fn headless_transcripts_are_not_captured() {
 #[test]
 fn secret_lines_are_kept_out_without_a_request() {
     let srv = FakeServer::start(vec![]);
-    let env = Env::new(&srv.url, "secret").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "secret")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let ev = json!({"session_id": "c5", "turns": [
         {"role": "user", "text": "the key is ghp_0123456789abcdefghijklmnopqrstuvwxyzAB"},
     ]});
@@ -672,7 +680,9 @@ fn capture_is_kept_for_retry_when_the_server_is_down() {
         Step::post("/v1/recall").json(recall(&[])),
         Step::post("/v1/session/end").status(503).raw("busy"),
     ]);
-    let env = Env::new(&srv.url, "retry").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "retry")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let ev = json!({"session_id": "c6", "turns": [{"role": "user", "text": "Releases ship on Tuesdays"}]});
     let (_, err) = env.run(&["hook", "session-end"], &ev);
     assert!(err.contains("capture"), "{err}");
@@ -737,7 +747,9 @@ fn capture_keeps_the_newest_lines_and_leaves_the_rest_for_later() {
             .body(move |body| body["summary"] == second)
             .json(json!({})),
     ]);
-    let env = Env::new(&srv.url, "cap-capture").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "cap-capture")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let turns: Vec<Value> = [&a, &b, &c]
         .iter()
         .map(|t| json!({"role": "user", "text": t}))
@@ -762,7 +774,9 @@ fn an_oversized_line_is_skipped_not_blocking_the_batch() {
             .body(|body| body["summary"] == "Releases ship on Tuesdays.\n")
             .json(json!({})),
     ]);
-    let env = Env::new(&srv.url, "oversize").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "oversize")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let ev = json!({"session_id": "c8", "turns": [
         {"role": "user", "text": "Releases ship on Tuesdays"},
         {"role": "user", "text": "log ".repeat(2_000)},
@@ -775,7 +789,9 @@ fn an_oversized_line_is_skipped_not_blocking_the_batch() {
 #[test]
 fn unreachable_server_stops_capture_and_releases_nothing_it_did_not_send() {
     let srv = FakeServer::start(vec![Step::post("/v1/recall").status(503).raw("busy")]);
-    let env = Env::new(&srv.url, "cap-down").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "cap-down")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let ev = json!({"session_id": "c9", "turns": [
         {"role": "user", "text": "Releases ship on Tuesdays"},
         {"role": "user", "text": "Billing owns the invoice service"},
@@ -783,6 +799,28 @@ fn unreachable_server_stops_capture_and_releases_nothing_it_did_not_send() {
     let (_, err) = env.run(&["hook", "pre-compact"], &ev);
     assert!(err.contains("unavailable"), "{err}");
     assert_eq!(env.state("c9")["captured"], json!([]));
+    srv.assert_done();
+}
+
+#[test]
+fn a_busy_server_skips_the_prompt_without_silencing_the_hooks() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["expand_entities"] == false)
+            .status(503)
+            .json(json!({"error": "expanded-recall capacity exhausted", "reason": "capacity", "retry_after_ms": 200})),
+    ]);
+    let env = Env::new(&srv.url, "busy");
+    let (out, err) = env.run(
+        &["hook", "prompt", "--harness", "claude"],
+        &json!({"session_id": "b1", "prompt": PROMPT}),
+    );
+    assert_eq!(out, "");
+    assert!(err.contains("busy"), "{err}");
+    assert!(
+        !env.dir.join("down").exists(),
+        "a server at its concurrency cap is up"
+    );
     srv.assert_done();
 }
 
@@ -920,7 +958,9 @@ fn codex_subagents_and_injected_user_blocks_are_not_captured() {
             .body(|b| b["summary"] == "Keep the staging cluster for load tests.\n")
             .json(json!({})),
     ]);
-    let env = Env::new(&srv.url, "codex-kinds").set("YREM_HOOK_CAPTURE", "1");
+    let env = Env::new(&srv.url, "codex-kinds")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
     let msg = |content: Value, kinds: Value| {
         json!({"type": "response_item", "payload": {"type": "message", "role": "user",
                "content": content,
@@ -2243,4 +2283,210 @@ fn a_listing_that_never_answers_costs_the_decisions_not_the_briefing() {
         !env.dir.join("down").exists(),
         "a late listing is not a dead server"
     );
+}
+
+// ---------------------------------------------------------------- prompt source, capture scope
+
+fn prompt_transcript(env: &Env, source: &str) -> PathBuf {
+    write_transcript(
+        &env.dir,
+        &[json!({"type": "user", "promptSource": source,
+                 "message": {"role": "user", "content": PROMPT}})],
+    )
+}
+
+#[test]
+fn a_typed_prompt_keeps_the_usual_floor() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[hit(
+        "near",
+        "Payments uses PostgreSQL",
+        0.6,
+    )]))]);
+    let env = Env::new(&srv.url, "typed");
+    let path = prompt_transcript(&env, "typed");
+    let ev = json!({"session_id": "t1", "prompt": PROMPT, "transcript_path": path});
+    let ctx = context(&env.hook("prompt", "claude", &ev), "UserPromptSubmit");
+    assert!(ctx.contains("Payments uses PostgreSQL"), "{ctx}");
+    srv.assert_done();
+}
+
+#[test]
+fn a_queued_prompt_needs_a_closer_match() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall").json(recall(&[hit("near", "Payments uses PostgreSQL", 0.6)])),
+        Step::post("/v1/recall").json(recall(&[hit("close", "Payments DB is PostgreSQL 17", 0.7)])),
+    ]);
+    let env = Env::new(&srv.url, "queued");
+    // Claude Code runs the hook before it writes a queued prompt: the newest prompt record is
+    // the one that started the running turn, here an accepted suggestion.
+    let path = write_transcript(
+        &env.dir,
+        &[
+            json!({"type": "user", "promptSource": "suggestion_accepted",
+                   "message": {"role": "user", "content": "go on"}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}),
+        ],
+    );
+    let ev = |sid: &str| json!({"session_id": sid, "prompt": PROMPT, "transcript_path": path});
+    assert_eq!(
+        env.hook("prompt", "claude", &ev("q1")),
+        "",
+        "0.60 is enough for a typed prompt, not for one queued mid-turn"
+    );
+    let ctx = context(&env.hook("prompt", "claude", &ev("q2")), "UserPromptSubmit");
+    assert!(ctx.contains("PostgreSQL 17"), "{ctx}");
+    srv.assert_done();
+}
+
+#[test]
+fn an_accepted_suggestion_makes_no_query() {
+    let srv = FakeServer::start(vec![]);
+    let env = Env::new(&srv.url, "suggested");
+    let path = prompt_transcript(&env, "suggestion_accepted");
+    let ev = json!({"session_id": "s1", "prompt": PROMPT, "transcript_path": path});
+    assert_eq!(env.hook("prompt", "claude", &ev), "");
+    srv.assert_done();
+    assert!(srv.requests().is_empty());
+}
+
+#[test]
+fn a_short_prompt_needs_cosine_060() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[hit(
+        "m",
+        "Payments uses PostgreSQL",
+        0.55,
+    )]))]);
+    let env = Env::new(&srv.url, "short");
+    let ev = json!({"session_id": "s1", "prompt": "payments database version please"});
+    assert_eq!(env.hook("prompt", "claude", &ev), "");
+    srv.assert_done();
+}
+
+#[test]
+fn teammates_and_briefed_workers_are_not_captured() {
+    let srv = FakeServer::start(vec![]);
+    let env = Env::new(&srv.url, "team")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
+    let says = |t: &str| json!({"type": "user", "message": {"role": "user", "content": t}});
+    let mut teammate = says("Billing owns the invoice service");
+    teammate["teamName"] = json!("session-ddd6c66d");
+    teammate["agentName"] = json!("impl-526");
+    let teammate = write_transcript(&env.dir.join("teammate"), &[teammate]);
+    let worker = write_transcript(
+        &env.dir.join("worker"),
+        &[
+            says("Read .task-536.brief.md in this directory and carry it out exactly."),
+            says("Billing owns the invoice service"),
+        ],
+    );
+    for (sid, path) in [("t1", teammate), ("w1", worker)] {
+        let ev = json!({"session_id": sid, "transcript_path": path});
+        assert_eq!(env.hook("pre-compact", "claude", &ev), "");
+    }
+    srv.assert_done();
+    assert!(srv.requests().is_empty());
+}
+
+#[test]
+fn capture_goes_to_the_project_the_session_started_in() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["namespace"] == "payments")
+            .json(recall(&[])),
+        Step::post("/v1/session/end")
+            .body(|b| b["namespace"] == "payments")
+            .json(json!({"count": 1})),
+    ]);
+    let env = Env::new(&srv.url, "started")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_DIGEST", "0");
+    let project = repo(&env, "payments");
+    let path = write_transcript(
+        &env.dir,
+        &[
+            json!({"type": "user", "message": {"role": "user", "content": "Billing owns the invoice service"}}),
+        ],
+    );
+    let ev = |cwd: &Path| json!({"session_id": "m1", "cwd": cwd, "transcript_path": path});
+    env.hook("session-start", "claude", &ev(&project));
+    let scratch = env.dir.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    env.hook("pre-compact", "claude", &ev(&scratch));
+    srv.assert_done();
+}
+
+#[test]
+fn lines_with_addresses_keys_or_passwords_are_not_captured() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall").json(recall(&[])),
+        Step::post("/v1/session/end")
+            .body(|b| b["summary"] == "Billing owns the invoice service.\n")
+            .json(json!({"count": 1})),
+    ]);
+    let env = Env::new(&srv.url, "private")
+        .set("YREM_HOOK_CAPTURE", "1")
+        .set("YREM_HOOK_NAMESPACE", "payments");
+    let ev = json!({"session_id": "p1", "turns": [
+        {"role": "user", "text": "The new VPS answers on 10.0.0.12 behind the VPN"},
+        {"role": "user", "text": "The deploy key is ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMCOVFwq3Hl"},
+        {"role": "user", "text": "The root password lives in the vault folder"},
+        {"role": "user", "text": "Billing owns the invoice service"},
+    ]});
+    env.hook("pre-compact", "plain", &ev);
+    srv.assert_done();
+}
+
+#[test]
+fn session_end_thinks_without_consolidation_unless_asked() {
+    for (setting, wanted) in [(None, false), (Some("1"), true)] {
+        let srv = FakeServer::start(vec![
+            Step::post("/v1/think")
+                .body(move |b| b["run_consolidation"] == wanted)
+                .json(json!({})),
+        ]);
+        let mut env = Env::new(&srv.url, "think").set("YREM_HOOK_THINK", "1");
+        if let Some(v) = setting {
+            env = env.set("YREM_HOOK_CONSOLIDATE", v);
+        }
+        env.hook("session-end", "claude", &json!({"session_id": "e1"}));
+        srv.assert_done();
+    }
+}
+
+#[test]
+fn a_short_prompt_keeps_project_keyword_hits() {
+    let keyword = json!({
+        "rid": "otp", "text": "Saleroom OTP arrives by email to the shared mailbox", "score": 0.35,
+        "namespace": "auction-bot", "source": "user", "metadata": {},
+        "why_retrieved": ["keyword_match", "recent", "multi-lane agreement (2 lanes)"],
+    });
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[keyword]))]);
+    let env = Env::new(&srv.url, "short-kw").set("YREM_HOOK_NAMESPACE", "auction-bot");
+    let ev = json!({"session_id": "k1", "prompt": "what is the saleroom OTP flow"});
+    let ctx = context(&env.hook("prompt", "claude", &ev), "UserPromptSubmit");
+    assert!(ctx.contains("Saleroom OTP"), "{ctx}");
+    srv.assert_done();
+}
+
+#[test]
+fn a_typed_image_prompt_is_not_taken_for_a_queued_one() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[hit(
+        "near",
+        "Payments uses PostgreSQL",
+        0.6,
+    )]))]);
+    let env = Env::new(&srv.url, "image");
+    let path = write_transcript(
+        &env.dir,
+        &[json!({"type": "user", "promptSource": "typed",
+                 "message": {"role": "user", "content": format!("[Image #1]\n{PROMPT}")}})],
+    );
+    let ev = json!({"session_id": "i1", "prompt": PROMPT, "transcript_path": path});
+    let ctx = context(&env.hook("prompt", "claude", &ev), "UserPromptSubmit");
+    assert!(ctx.contains("Payments uses PostgreSQL"), "{ctx}");
+    srv.assert_done();
 }

@@ -62,6 +62,9 @@ Options:
       --skip-reinforce
           Ask the server not to reinforce the returned memories. By default every recall raises their access count and half-life.
 
+      --expand-entities
+          Also return memories linked through shared entities (the server's graph lane). Off by default: it changed 5 of 260 hits when real prompts were replayed, and the server runs only a few such recalls at once.
+
       --stdin
           Read the query from stdin instead of the QUERY argument.
 

@@ -15,7 +15,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde_json::Value;
 
-pub use schema::{compact, compact_schema};
+pub use schema::{compact, compact_schema, compact_schema_with_aliases};
 
 use crate::error::Result;
 use crate::harness;
@@ -43,8 +43,16 @@ impl Server {
     }
 
     /// The app a write goes through: it stamps the harness the connected client belongs to.
+    ///
+    /// A client of the discover era sends no `initialize`; its name comes in each request's
+    /// `_meta` instead. Reading only the handshake left every row written from Claude Code in
+    /// one week (2026-12) without a harness, while the CLI's rows kept theirs.
     fn writer(&self, ctx: &RequestContext<RoleServer>) -> App {
-        let client = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
+        let client = ctx
+            .peer
+            .peer_info()
+            .map(|i| i.client_info.name.clone())
+            .or_else(|| ctx.meta.client_info().map(|i| i.name));
         let harness = harness::for_mcp(&|k| std::env::var(k).ok(), client.as_deref());
         self.app.as_ref().clone().with_harness(harness)
     }
@@ -103,7 +111,7 @@ impl Server {
 
     #[tool(
         description = "Semantic search over memories. Ranked hits with 300-character snippets; memory_get for full text.",
-        input_schema = compact_schema::<RecallArgs>(),
+        input_schema = compact_schema_with_aliases::<RecallArgs>(&[("limit", "top_k")]),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recall(
@@ -129,7 +137,7 @@ impl Server {
 
     #[tool(
         description = "Replace a changed fact. New record links the old rid and keeps created_at.",
-        input_schema = compact_schema::<CorrectArgs>(),
+        input_schema = compact_schema_with_aliases::<CorrectArgs>(&[("text", "new_text")]),
         annotations(read_only_hint = false, destructive_hint = true, open_world_hint = false)
     )]
     async fn correct(

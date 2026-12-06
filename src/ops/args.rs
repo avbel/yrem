@@ -193,6 +193,10 @@ pub struct RememberArgs {
 
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI and MCP flags"
+)]
 pub struct RecallArgs {
     #[arg(
         long_help = "Natural-language search text. Omit when using --stdin.",
@@ -202,6 +206,8 @@ pub struct RecallArgs {
     pub query: String,
     #[arg(long_help = "Maximum results, 1 to 100 (server default 10).", long)]
     #[schemars(range(min = 1, max = 100))]
+    // Agents pass `limit`: 8 of 93 MCP recalls in one week failed on it.
+    #[serde(alias = "limit")]
     pub top_k: Option<u32>,
     #[arg(
         long_help = "Only memories in this namespace (a row-level tag within the token's database).",
@@ -246,6 +252,13 @@ pub struct RecallArgs {
     )]
     #[serde(default)]
     pub skip_reinforce: bool,
+    /// Also follow shared entities (slower, capped server-side).
+    #[arg(
+        long_help = "Also return memories linked through shared entities (the server's graph lane). Off by default: it changed 5 of 260 hits when real prompts were replayed, and the server runs only a few such recalls at once.",
+        long
+    )]
+    #[serde(default)]
+    pub expand_entities: bool,
     /// Full text and metadata, not snippets.
     #[arg(skip)]
     #[serde(default)]
@@ -577,6 +590,12 @@ pub struct MemoryListArgs {
     )]
     #[serde(default)]
     pub desc: bool,
+    #[arg(
+        long_help = "With --desc: the next_cursor of the previous page, to get the page after it. --offset does not page a --desc listing.",
+        long,
+        requires = "desc"
+    )]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]

@@ -7,6 +7,7 @@ Long-term memory is yantrikdb, reached through yrem: the `yrem` MCP tools when c
 - Recall before answering about past context: `recall` / `yrem recall "<question>"`. MCP hits carry a 300-character snippet; `memory_get <rid>` has the full text
 - Durable fact learned (decision, preference, person, project context): `remember` / `yrem remember "<specific fact>"`. One short fact per memory; act on `warnings` (too long, or nearly a stored fact: `correct` it instead)
 - Stored fact changed: `correct` / `yrem correct <rid> --reason "<why>" --new-text "<fact>"`, never a second remember
+- State that changes (the release running in an environment, an environment's layout, a task's status) is one memory per topic, e.g. "Fluidd prod: current release …": `correct` it on every change instead of adding a dated row per event; history belongs in git or the deploy log. A `remember` warning that names a memory logging the same topic means: `correct` that one
 - Latest value of something that changes: `memory_current` / `yrem memory current --namespace <ns>`
 - After long or state-changing work: `think` / `yrem think`
 - Batch `memories` or `metadata_merge` from the shell: `yrem call <tool> '<json>'`

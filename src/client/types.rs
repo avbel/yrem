@@ -54,6 +54,8 @@ pub struct RecallRequest {
     pub include_superseded: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_reinforce: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand_entities: Option<bool>,
     /// `[since, until]` in unix seconds. Servers may ignore it; yrem also filters locally.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_window: Option<(f64, f64)>,
@@ -202,6 +204,8 @@ pub struct MemoriesQuery {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
     pub order: Option<String>,
+    /// The previous page's `next_cursor`, for structural (`order=desc`) listings.
+    pub since_rid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

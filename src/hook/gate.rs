@@ -27,7 +27,11 @@
 //! only). About 67% of top-10 hits carry a graph reason, mostly through generic words (`API`,
 //! `POST`), so that lane says little about agreement.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
+
+use crate::time::unix_secs;
+use crate::topic;
 
 const AUTO_CAPTURE: &str = "session_auto_capture";
 /// Merges of curated facts were never shorter than 825 chars; merges of prompts had a
@@ -40,6 +44,11 @@ const KEYWORD_MIN_SCORE: f64 = 0.30;
 const KEYWORD_MIN_LANES: u32 = 2;
 /// A shorter project name ("sui", "yrem") is an ordinary word too often to be recognised in text.
 const MIN_NAME_CHARS: usize = 5;
+/// A dated state line ("Fluidd prod deploy 2026-11-19: …") older than this was likely replaced
+/// by a newer one; it comes back only on a close match. 157 of 179 hits injected in one week
+/// (2026-12) were over 7 days old, the old deploy states among them.
+const STALE_STATE_SECS: f64 = 14.0 * 86_400.0;
+const STALE_STATE_MIN_SIMILARITY: f64 = 0.65;
 const KEYWORD: &str = "keyword_match";
 const GRAPH: &str = "graph-connected";
 
@@ -52,12 +61,22 @@ pub struct Gate {
     pub include_captured: bool,
     pub excluded_namespaces: Vec<String>,
     pub project: Option<String>,
+    /// Unix seconds the age of state lines is measured from; `None` turns that check off.
+    pub now: Option<f64>,
 }
 
 impl Gate {
     #[must_use]
     pub fn with_project(self, project: Option<String>) -> Self {
         Self { project, ..self }
+    }
+
+    #[must_use]
+    pub fn with_now(self, now: f64) -> Self {
+        Self {
+            now: Some(now),
+            ..self
+        }
     }
 
     /// Why a row must not be injected whatever its relevance, or `None` when it may be:
@@ -105,6 +124,9 @@ impl Gate {
         }
         let cosine = similarity(hit);
         let at_least = |floor: f64| cosine.is_some_and(|s| s >= floor);
+        if self.is_stale_state(hit) && !at_least(STALE_STATE_MIN_SIMILARITY) {
+            return Some("stale");
+        }
         match &self.project {
             None => (!at_least(self.min_similarity)).then_some("similarity"),
             Some(_) if self.is_project_hit(hit) => {
@@ -115,23 +137,57 @@ impl Gate {
         }
     }
 
-    /// Whether a row belongs to the project: its namespace, or its text, names it.
+    /// Whether a row belongs to the project: its namespace names it, or it has no namespace of
+    /// its own (`default`) and its text names it. Rows written before project namespaces
+    /// existed sit in `default`; a row of another project that mentions this one is not this
+    /// project's (an `ai-skills` measurement that named fluidd was injected in fluidd sessions).
     #[must_use]
     pub fn is_project_hit(&self, row: &Value) -> bool {
         let Some(project) = self.project.as_deref() else {
             return false;
         };
-        row.get("namespace").and_then(Value::as_str) == Some(project)
-            || row
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|t| names(t, project))
+        let namespace = row.get("namespace").and_then(Value::as_str).unwrap_or("");
+        namespace == project
+            || (matches!(namespace, "" | "default")
+                && row
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| names(t, project)))
+    }
+
+    /// A dated state line older than `STALE_STATE_SECS`, counted from its last correction.
+    #[must_use]
+    pub fn is_stale_state(&self, row: &Value) -> bool {
+        let Some(now) = self.now else {
+            return false;
+        };
+        let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+        topic::dated_topic(text).is_some() && now - last_changed(row) > STALE_STATE_SECS
+    }
+
+    /// A project hit that passes on keyword agreement alone (see the module docs).
+    #[must_use]
+    pub fn passes_by_keyword(&self, hit: &Value) -> bool {
+        self.is_project_hit(hit) && keyword_agreement(hit)
     }
 
     /// Puts the project's hits first, keeping the server's order within each group.
     pub fn prioritize(&self, hits: &mut [&Value]) {
         hits.sort_by_key(|h| !self.is_project_hit(h));
     }
+}
+
+/// When a row last changed: its correction time (`correct` keeps `created_at`), else its
+/// creation.
+#[must_use]
+pub fn last_changed(row: &Value) -> f64 {
+    let created = row.get("created_at").and_then(Value::as_f64).unwrap_or(0.0);
+    let corrected = metadata(row)
+        .get("corrected_at")
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map_or(0.0, |t| unix_secs(t.with_timezone(&Utc)));
+    created.max(corrected)
 }
 
 /// Case-insensitive whole-word match: `fluidd` is in "Fluidd task #3" but not in "fluiddb" or

@@ -5,9 +5,12 @@
 //! the newest rows of the project, plus whatever is recent anywhere, make a list that
 //! follows the work.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 
 use super::gate::{self, Gate};
+use crate::topic;
 
 /// Rows fetched when listing every namespace, and the project's own namespace.
 pub const FETCH_RECENT: u32 = 100;
@@ -60,10 +63,18 @@ pub fn select(
         .chain(usable(in_project, gate, excluded))
         .collect();
     mine.sort_by(|a, b| created(b).total_cmp(&created(a)));
+    let latest = latest_per_topic(&mine);
+    let mut topics_seen = HashSet::new();
     let mut chosen: Vec<&Value> = Vec::new();
     for row in mine {
-        if chosen.len() < limit && !chosen.iter().any(|c| rid(c) == rid(row)) {
-            chosen.push(row);
+        // A topic's line is the one that changed last, shown where its newest row would be.
+        let pick = match topic_of(row) {
+            Some(topic) if !topics_seen.insert(topic.clone()) => continue,
+            Some(topic) => latest.get(&topic).copied().unwrap_or(row),
+            None => row,
+        };
+        if chosen.len() < limit && !chosen.iter().any(|c| rid(c) == rid(pick)) {
+            chosen.push(pick);
         }
     }
     let others = if gate.project.is_some() {
@@ -97,6 +108,28 @@ fn usable<'a>(rows: &'a [Value], gate: &Gate, excluded: &[String]) -> Vec<&'a Va
         .collect();
     rows.sort_by(|a, b| created(b).total_cmp(&created(a)));
     rows
+}
+
+/// The row that changed last for each dated topic. Of several state lines about the same thing
+/// ("Fluidd prod deploy 2026-12-04" and "… 2026-12-03") only that one is a live decision: in
+/// one week 42% of the fluidd briefing lines were deploy logs. A correction counts as a change,
+/// though it keeps the old `created_at`.
+fn latest_per_topic<'a>(rows: &[&'a Value]) -> HashMap<String, &'a Value> {
+    let mut latest: HashMap<String, (&'a Value, f64)> = HashMap::new();
+    for row in rows {
+        if let Some(topic) = topic_of(row) {
+            let changed = gate::last_changed(row);
+            let entry = latest.entry(topic).or_insert((*row, changed));
+            if changed > entry.1 {
+                *entry = (*row, changed);
+            }
+        }
+    }
+    latest.into_iter().map(|(t, (r, _))| (t, r)).collect()
+}
+
+fn topic_of(row: &Value) -> Option<String> {
+    text(row).and_then(topic::dated_topic)
 }
 
 fn decision(row: &Value) -> Decision {
