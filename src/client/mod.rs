@@ -1,7 +1,10 @@
 //! HTTP client for `yantrikdb-server`.
 
+mod failover;
 mod types;
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -11,53 +14,45 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use failover::{Decision, Failover, default_state_dir};
 
+pub use failover::DEFAULT_PROBE_INTERVAL;
 pub use types::*;
 
-/// Thin typed wrapper over `reqwest::Client`. Cheap to share; it pools connections.
 #[derive(Debug, Clone)]
-pub struct Client {
+struct Endpoint {
     http: reqwest::Client,
     base: Url,
 }
 
-impl Client {
-    /// Builds a client for `config`.
-    ///
-    /// # Errors
-    /// Invalid URL, an `https` URL in a build without TLS, or a token that is not a valid header.
-    pub fn new(config: &Config) -> Result<Self> {
-        Self::with_timeouts(config, Duration::from_secs(3), Duration::from_secs(15))
-    }
+enum AttemptError {
+    /// Failed before receiving an HTTP response (connect, DNS, TLS, timeout).
+    Connect(Error),
+    /// Server responded (non-2xx status, body read failure, JSON decode failure).
+    Response(Error),
+}
 
-    /// Builds a client with explicit connect / total timeouts.
-    ///
-    /// # Errors
-    /// See [`Client::new`].
-    pub fn with_timeouts(config: &Config, connect: Duration, total: Duration) -> Result<Self> {
-        let base = Url::parse(&config.url)
-            .map_err(|e| Error::Invalid(format!("server URL `{}`: {e}", config.url)))?;
-        check_scheme(&base)?;
-        let mut headers = HeaderMap::new();
-        if let Some(token) = &config.token {
-            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| Error::Invalid("token contains invalid characters".into()))?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
+impl AttemptError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Connect(e) | Self::Response(e) => e,
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(connect)
-            .timeout(total)
-            .user_agent(concat!("yrem/", env!("CARGO_PKG_VERSION")))
-            .default_headers(headers)
-            .build()?;
-        Ok(Self { http, base })
     }
+}
 
-    /// Server base URL.
-    #[must_use]
-    pub fn base(&self) -> &Url {
-        &self.base
+impl Endpoint {
+    fn build(
+        label: &str,
+        raw_url: &str,
+        token: Option<&str>,
+        connect: Duration,
+        total: Duration,
+    ) -> Result<Self> {
+        let base = Url::parse(raw_url)
+            .map_err(|e| Error::Invalid(format!("{label} URL `{raw_url}`: {e}")))?;
+        check_scheme(&base)?;
+        let http = build_http(token, connect, total)?;
+        Ok(Self { http, base })
     }
 
     fn url(&self, path: &str, query: Option<&Value>) -> Url {
@@ -84,6 +79,163 @@ impl Client {
         url
     }
 
+    async fn send_once(
+        &self,
+        op: &str,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+    ) -> std::result::Result<Value, AttemptError> {
+        let mut req = self.http.request(method, self.url(path, query));
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let resp = req.send().await.map_err(|e| {
+            if e.is_connect() {
+                AttemptError::Connect(transport(e))
+            } else {
+                AttemptError::Response(transport(e))
+            }
+        })?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AttemptError::Response(transport(e)))?;
+        if !status.is_success() {
+            return Err(AttemptError::Response(map_status(op, status, &text)));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| AttemptError::Response(Error::Decode(format!("{op}: {e}"))))
+    }
+}
+
+fn build_http(token: Option<&str>, connect: Duration, total: Duration) -> Result<reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    if let Some(token) = token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Error::Invalid("token contains invalid characters".into()))?;
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
+    Ok(reqwest::Client::builder()
+        .connect_timeout(connect)
+        .timeout(total)
+        .user_agent(concat!("yrem/", env!("CARGO_PKG_VERSION")))
+        .default_headers(headers)
+        .build()?)
+}
+
+/// Thin typed wrapper over `reqwest::Client`. Cheap to share; it pools connections.
+#[derive(Debug, Clone)]
+pub struct Client {
+    primary: Endpoint,
+    failover: Option<Arc<Failover>>,
+}
+
+impl Client {
+    /// Builds a client for `config`.
+    ///
+    /// # Errors
+    /// Invalid URL, an `https` URL in a build without TLS, or a token that is not a valid header.
+    pub fn new(config: &Config) -> Result<Self> {
+        Self::with_timeouts(config, Duration::from_secs(3), Duration::from_secs(15))
+    }
+
+    /// Builds a client with explicit connect / total timeouts.
+    ///
+    /// # Errors
+    /// See [`Client::new`].
+    pub fn with_timeouts(config: &Config, connect: Duration, total: Duration) -> Result<Self> {
+        let primary = Endpoint::build(
+            "server",
+            &config.url,
+            config.token.as_deref(),
+            connect,
+            total,
+        )?;
+        let failover = match &config.fallback_url {
+            Some(raw_fallback) => {
+                let fallback = if let Some(token) = &config.fallback_token {
+                    Endpoint::build(
+                        "fallback server",
+                        raw_fallback,
+                        Some(token.as_str()),
+                        connect,
+                        total,
+                    )?
+                } else {
+                    let base = Url::parse(raw_fallback).map_err(|e| {
+                        Error::Invalid(format!("fallback server URL `{raw_fallback}`: {e}"))
+                    })?;
+                    check_scheme(&base)?;
+                    Endpoint {
+                        http: primary.http.clone(),
+                        base,
+                    }
+                };
+                let state_dir = default_state_dir(&|k| std::env::var(k).ok());
+                Some(Arc::new(Failover::new(
+                    primary.base.as_str(),
+                    fallback,
+                    state_dir,
+                    DEFAULT_PROBE_INTERVAL,
+                    connect.min(total),
+                )))
+            }
+            None => None,
+        };
+        Ok(Self { primary, failover })
+    }
+
+    /// Overrides the failover state directory and primary probe interval (no-op without fallback).
+    #[must_use]
+    pub fn with_failover_options(
+        mut self,
+        state_dir: Option<PathBuf>,
+        probe_interval: Duration,
+    ) -> Self {
+        if let Some(failover) = &self.failover {
+            self.failover = Some(Arc::new(failover.with_options(
+                self.primary.base.as_str(),
+                state_dir,
+                probe_interval,
+            )));
+        }
+        self
+    }
+
+    /// Primary server base URL.
+    #[must_use]
+    pub fn base(&self) -> &Url {
+        &self.primary.base
+    }
+
+    /// Configured fallback server base URL, if any.
+    #[must_use]
+    pub fn fallback_base(&self) -> Option<&Url> {
+        self.failover.as_ref().map(|f| &f.fallback().base)
+    }
+
+    /// True when failover is configured and currently routed to the fallback endpoint.
+    #[must_use]
+    pub fn using_fallback(&self) -> bool {
+        self.failover.as_ref().is_some_and(|f| f.is_active())
+    }
+
+    /// Endpoint base URL currently in use (fallback when active, otherwise primary).
+    #[must_use]
+    pub fn active_base(&self) -> &Url {
+        match &self.failover {
+            Some(f) if f.is_active() => &f.fallback().base,
+            _ => &self.primary.base,
+        }
+    }
+
     /// Sends a request and decodes the JSON answer. `op` names the operation in errors.
     async fn send(
         &self,
@@ -93,20 +245,103 @@ impl Client {
         query: Option<&Value>,
         body: Option<&Value>,
     ) -> Result<Value> {
-        let mut req = self.http.request(method, self.url(path, query));
-        if let Some(body) = body {
-            req = req.json(body);
+        let Some(failover) = &self.failover else {
+            return self
+                .primary
+                .send_once(op, method, path, query, body)
+                .await
+                .map_err(AttemptError::into_error);
+        };
+
+        match failover.decide() {
+            Decision::Primary => {
+                self.send_primary_with_failover(failover, op, method, path, query, body)
+                    .await
+            }
+            Decision::Fallback => failover
+                .fallback()
+                .send_once(op, method, path, query, body)
+                .await
+                .map_err(AttemptError::into_error),
+            Decision::ProbePrimary(guard) => {
+                if self.probe_primary(failover.probe_timeout()).await {
+                    guard.restore_primary();
+                    tracing::info!(
+                        primary = %self.primary.base,
+                        "primary connection restored"
+                    );
+                    self.send_primary_with_failover(failover, op, method, path, query, body)
+                        .await
+                } else {
+                    drop(guard);
+                    failover
+                        .fallback()
+                        .send_once(op, method, path, query, body)
+                        .await
+                        .map_err(AttemptError::into_error)
+                }
+            }
         }
-        let resp = req.send().await.map_err(transport)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(transport)?;
-        if !status.is_success() {
-            return Err(map_status(op, status, &text));
+    }
+
+    async fn send_primary_with_failover(
+        &self,
+        failover: &Failover,
+        op: &str,
+        method: Method,
+        path: &str,
+        query: Option<&Value>,
+        body: Option<&Value>,
+    ) -> Result<Value> {
+        match self
+            .primary
+            .send_once(op, method.clone(), path, query, body)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(AttemptError::Response(e)) => Err(e),
+            Err(AttemptError::Connect(primary_err)) => {
+                match failover
+                    .fallback()
+                    .send_once(op, method, path, query, body)
+                    .await
+                {
+                    Ok(v) => {
+                        failover.activate_fallback();
+                        tracing::warn!(
+                            primary = %self.primary.base,
+                            fallback = %failover.fallback().base,
+                            error = %primary_err,
+                            "primary connection failed; switched to fallback"
+                        );
+                        Ok(v)
+                    }
+                    Err(AttemptError::Response(e)) => {
+                        failover.activate_fallback();
+                        tracing::warn!(
+                            primary = %self.primary.base,
+                            fallback = %failover.fallback().base,
+                            error = %primary_err,
+                            "primary connection failed; switched to fallback"
+                        );
+                        Err(e)
+                    }
+                    Err(AttemptError::Connect(fallback_err)) => Err(Error::Unavailable(format!(
+                        "primary failed ({primary_err}); fallback failed ({fallback_err})"
+                    ))),
+                }
+            }
         }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).map_err(|e| Error::Decode(format!("{op}: {e}")))
+    }
+
+    async fn probe_primary(&self, timeout: Duration) -> bool {
+        self.primary
+            .http
+            .get(self.primary.url("/v1/health", None))
+            .timeout(timeout)
+            .send()
+            .await
+            .is_ok_and(|resp| resp.status().is_success())
     }
 
     async fn get(&self, op: &str, path: &str, query: Option<&Value>) -> Result<Value> {

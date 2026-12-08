@@ -8,15 +8,20 @@ use crate::error::Error;
 
 /// Builds the doctor report. Problems are reported in the JSON, not as errors.
 pub async fn run(config: &Config) -> Value {
-    let mut report = json!({
-        "config": {
-            "url": config.url,
-            "url_from": config.url_origin,
-            "token": config.token.as_ref().map(|_| "<redacted>"),
-            "token_from": config.token_origin,
-            "file": config.file.as_ref().map(|p| p.display().to_string()),
-        },
+    let mut cfg = json!({
+        "url": config.url,
+        "url_from": config.url_origin,
+        "token": config.token.as_ref().map(|_| "<redacted>"),
+        "token_from": config.token_origin,
+        "file": config.file.as_ref().map(|p| p.display().to_string()),
     });
+    if config.fallback_url.is_some() || config.fallback_token.is_some() {
+        cfg["fallback_url"] = json!(config.fallback_url);
+        cfg["fallback_url_from"] = json!(config.fallback_url_origin);
+        cfg["fallback_token"] = json!(config.fallback_token.as_ref().map(|_| "<redacted>"));
+        cfg["fallback_token_from"] = json!(config.fallback_token_origin);
+    }
+    let mut report = json!({ "config": cfg });
     let client = match Client::new(config) {
         Ok(c) => c,
         Err(e) => {
@@ -30,6 +35,11 @@ pub async fn run(config: &Config) -> Value {
         Ok(_) => json!({ "ok": true }),
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
     };
+    if client.fallback_base().is_some() {
+        report["connectivity"]["active_url"] =
+            json!(client.active_base().as_str().trim_end_matches('/'));
+        report["connectivity"]["using_fallback"] = json!(client.using_fallback());
+    }
     if let Ok(h) = &health {
         report["server_version"] = h["version"].clone();
         report["health"] = h.clone();

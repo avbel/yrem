@@ -16,8 +16,52 @@ fn config(url: &str) -> Config {
         token: Some(TOKEN.to_owned()),
         url_origin: Origin::Flag,
         token_origin: Origin::Flag,
+        fallback_url: None,
+        fallback_token: None,
+        fallback_url_origin: Origin::Unset,
+        fallback_token_origin: Origin::Unset,
         file: None,
     }
+}
+
+fn config_with_fallback(url: &str, fallback_url: &str, fallback_token: Option<&str>) -> Config {
+    Config {
+        url: url.to_owned(),
+        token: Some(TOKEN.to_owned()),
+        url_origin: Origin::Flag,
+        token_origin: Origin::Flag,
+        fallback_url: Some(fallback_url.to_owned()),
+        fallback_token: fallback_token.map(str::to_owned),
+        fallback_url_origin: Origin::Flag,
+        fallback_token_origin: if fallback_token.is_some() {
+            Origin::Flag
+        } else {
+            Origin::Unset
+        },
+        file: None,
+    }
+}
+
+fn dead_addr() -> (std::net::SocketAddr, String) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    (addr, format!("http://{addr}"))
+}
+
+fn dead_url() -> String {
+    dead_addr().1
+}
+
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "yrem-client-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
 }
 
 fn client(srv: &FakeServer) -> Client {
@@ -367,4 +411,360 @@ fn exit_codes_and_retryable() {
         assert_eq!(e.is_retryable(), retry, "{e:?}");
         assert_ne!(e.to_string(), "");
     }
+}
+
+// ------------------------------------------------------------ failover
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_switches_on_connect_error_and_stays_on_fallback_within_interval() {
+    let primary_url = dead_url();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fallback-1"})),
+        Step::get("/v1/stats").json(json!({"source": "fallback-2"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+    let c = Client::new(&cfg)
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(600));
+
+    assert_eq!(c.base().as_str().trim_end_matches('/'), primary_url);
+    assert_eq!(
+        c.fallback_base().unwrap().as_str().trim_end_matches('/'),
+        fallback.url
+    );
+    assert!(!c.using_fallback());
+    assert_eq!(c.active_base().as_str().trim_end_matches('/'), primary_url);
+
+    let r1 = c.stats().await.unwrap();
+    assert_eq!(r1["source"], "fallback-1");
+    assert!(c.using_fallback());
+    assert_eq!(c.base().as_str().trim_end_matches('/'), primary_url);
+    assert_eq!(c.active_base().as_str().trim_end_matches('/'), fallback.url);
+
+    let r2 = c.stats().await.unwrap();
+    assert_eq!(r2["source"], "fallback-2");
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_probes_primary_after_interval_and_restores_when_available() {
+    let (primary_addr, primary_url) = dead_addr();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fallback-1"})),
+        Step::get("/v1/stats").json(json!({"source": "fallback-2"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+    let c = Client::with_timeouts(&cfg, Duration::from_millis(200), Duration::from_millis(500))
+        .unwrap()
+        .with_failover_options(None, Duration::from_millis(80));
+
+    // Step 1 fails to connect to closed primary -> switches to fallback.
+    assert_eq!(c.stats().await.unwrap()["source"], "fallback-1");
+    assert!(c.using_fallback());
+
+    // Step 2 within interval goes straight to fallback without touching primary.
+    assert_eq!(c.stats().await.unwrap()["source"], "fallback-2");
+    assert!(c.using_fallback());
+
+    // Primary comes back online on its address; after probe interval, /v1/health restores it.
+    let primary = FakeServer::start_at(
+        primary_addr,
+        vec![
+            Step::get("/v1/health").json(json!({"status": "ok"})),
+            Step::get("/v1/stats").json(json!({"source": "primary-restored"})),
+            Step::get("/v1/stats").json(json!({"source": "primary-steady"})),
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.stats().await.unwrap()["source"], "primary-restored");
+    assert!(!c.using_fallback());
+    assert_eq!(c.active_base().as_str().trim_end_matches('/'), primary.url);
+
+    // Subsequent calls go straight to primary.
+    assert_eq!(c.stats().await.unwrap()["source"], "primary-steady");
+
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_failed_probe_stays_on_fallback_and_resets_interval() {
+    let (primary_addr, primary_url) = dead_addr();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fb-1"})),
+        Step::get("/v1/stats").json(json!({"source": "fb-2"})),
+        Step::get("/v1/stats").json(json!({"source": "fb-3"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+    let c = Client::with_timeouts(&cfg, Duration::from_millis(200), Duration::from_millis(500))
+        .unwrap()
+        .with_failover_options(None, Duration::from_millis(80));
+
+    // Initial failover (primary port closed).
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-1");
+
+    // Primary starts up unhealthy (503 on /v1/health), then becomes healthy.
+    let primary = FakeServer::start_at(
+        primary_addr,
+        vec![
+            Step::get("/v1/health")
+                .status(503)
+                .json(json!({"error": "booting"})),
+            Step::get("/v1/health").json(json!({"status": "ok"})),
+            Step::get("/v1/stats").json(json!({"source": "primary-ok"})),
+        ],
+    );
+
+    // Wait for first probe: /v1/health returns 503 -> stays on fallback.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-2");
+    assert!(c.using_fallback());
+
+    // Immediate next call must NOT probe primary again (timer was reset).
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-3");
+
+    // Wait for second probe: /v1/health returns 200 -> restores primary.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.stats().await.unwrap()["source"], "primary-ok");
+    assert!(!c.using_fallback());
+
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_does_not_switch_on_post_connect_response_timeout() {
+    let primary = FakeServer::start(vec![
+        Step::post("/v1/remember").delay(Duration::from_millis(400)),
+    ]);
+    let fallback = FakeServer::start(vec![]);
+    let cfg = config_with_fallback(&primary.url, &fallback.url, None);
+    let c = Client::with_timeouts(&cfg, Duration::from_secs(2), Duration::from_millis(120))
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(600));
+
+    let req = yrem::client::RememberRequest {
+        text: "fact".into(),
+        ..Default::default()
+    };
+    let err = c.remember(&req).await.unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+    // Primary accepted TCP and received the POST: must NOT switch to fallback or replay the write.
+    assert!(!c.using_fallback());
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_probe_is_capped_by_connect_timeout() {
+    let (primary_addr, primary_url) = dead_addr();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fb-1"})),
+        Step::get("/v1/stats").json(json!({"source": "fb-2"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+    // Short connect timeout (100ms) vs long total timeout (5s).
+    let c = Client::with_timeouts(&cfg, Duration::from_millis(100), Duration::from_secs(5))
+        .unwrap()
+        .with_failover_options(None, Duration::from_millis(60));
+
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-1");
+
+    // Primary accepts TCP but stalls /v1/health for 2s; probe must time out in ~100ms, not 5s.
+    let primary = FakeServer::start_at(
+        primary_addr,
+        vec![Step::get("/v1/health").delay(Duration::from_secs(2))],
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-2");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "probe blocked for {:?} instead of connect timeout",
+        started.elapsed()
+    );
+    assert!(c.using_fallback());
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_does_not_switch_on_http_error_responses() {
+    let primary = FakeServer::start(vec![
+        Step::get("/v1/health")
+            .status(401)
+            .json(json!({"error": "bad token"})),
+        Step::get("/v1/health")
+            .status(404)
+            .json(json!({"error": "nope"})),
+        Step::get("/v1/health")
+            .status(503)
+            .json(json!({"error": "ro"})),
+    ]);
+    let fallback = FakeServer::start(vec![]);
+    let cfg = config_with_fallback(&primary.url, &fallback.url, None);
+    let c = Client::new(&cfg)
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(600));
+
+    assert!(matches!(
+        c.health().await,
+        Err(Error::Auth { status: 401, .. })
+    ));
+    assert!(matches!(c.health().await, Err(Error::NotFound(_))));
+    assert!(matches!(c.health().await, Err(Error::Unavailable(_))));
+    assert!(!c.using_fallback());
+
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_uses_separate_fallback_token_and_validates_fallback_config() {
+    let primary_url = dead_url();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats")
+            .auth(Some("Bearer fb_custom_tok"))
+            .json(json!({"ok": true})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, Some("fb_custom_tok"));
+    let c = Client::new(&cfg)
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(600));
+
+    assert_eq!(c.stats().await.unwrap()["ok"], true);
+    fallback.assert_done();
+
+    let bad_url = config_with_fallback("http://127.0.0.1:1", "not a url", None);
+    assert!(matches!(Client::new(&bad_url), Err(Error::Invalid(_))));
+
+    let bad_scheme = config_with_fallback("http://127.0.0.1:1", "ftp://example.com", None);
+    assert!(matches!(Client::new(&bad_scheme), Err(Error::Invalid(_))));
+
+    let bad_tok = config_with_fallback("http://127.0.0.1:1", "http://127.0.0.1:2", Some("a\nb"));
+    assert!(matches!(Client::new(&bad_tok), Err(Error::Invalid(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_reports_both_errors_and_does_not_activate_unreachable_fallback() {
+    let dir = scratch_dir("both-down");
+    let cfg = config_with_fallback(&dead_url(), &dead_url(), None);
+    let c = Client::new(&cfg)
+        .unwrap()
+        .with_failover_options(Some(dir.clone()), Duration::from_secs(600));
+    let err = c.health().await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Unavailable(m) if m.contains("primary failed") && m.contains("fallback failed")),
+        "{err:?}"
+    );
+    // Must not lock onto an unreachable fallback when both endpoints failed to connect.
+    assert!(!c.using_fallback());
+    assert!(!dir.exists());
+
+    // Fallback HTTP response (e.g. 401) means fallback IS reachable -> activates fallback & preserves error.
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/health")
+            .status(401)
+            .json(json!({"error": "wrong fallback token"})),
+    ]);
+    let cfg2 = config_with_fallback(&dead_url(), &fallback.url, None);
+    let c2 = Client::new(&cfg2)
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(600));
+    assert!(matches!(
+        c2.health().await,
+        Err(Error::Auth { status: 401, .. })
+    ));
+    assert!(c2.using_fallback());
+    fallback.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_persists_state_across_clients_and_clones() {
+    let dir = scratch_dir("persist");
+    let (primary_addr, primary_url) = dead_addr();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fb-from-c1"})),
+        Step::get("/v1/stats").json(json!({"source": "fb-from-c2"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+
+    let c1 = Client::with_timeouts(&cfg, Duration::from_millis(200), Duration::from_millis(500))
+        .unwrap()
+        .with_failover_options(Some(dir.clone()), Duration::from_millis(80));
+    let c1_clone = c1.clone();
+
+    assert_eq!(c1.stats().await.unwrap()["source"], "fb-from-c1");
+    assert!(c1_clone.using_fallback());
+
+    // A fresh Client (simulating another CLI or hook process) sees fallback active on disk.
+    let c2 = Client::with_timeouts(&cfg, Duration::from_millis(200), Duration::from_millis(500))
+        .unwrap()
+        .with_failover_options(Some(dir.clone()), Duration::from_millis(80));
+    assert!(c2.using_fallback());
+    assert_eq!(c2.stats().await.unwrap()["source"], "fb-from-c2");
+
+    // Primary recovers; after the interval, c2 probes and restores primary; c1 observes it from disk.
+    let primary = FakeServer::start_at(
+        primary_addr,
+        vec![
+            Step::get("/v1/health").json(json!({"status": "ok"})),
+            Step::get("/v1/stats").json(json!({"source": "primary-back"})),
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c2.stats().await.unwrap()["source"], "primary-back");
+    assert!(!c2.using_fallback());
+    assert!(!c1.using_fallback());
+
+    primary.assert_done();
+    fallback.assert_done();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failover_concurrent_calls_probe_primary_only_once() {
+    let (primary_addr, primary_url) = dead_addr();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"source": "fb-init"})),
+        Step::get("/v1/stats").json(json!({"source": "fb-concurrent"})),
+    ]);
+    let cfg = config_with_fallback(&primary_url, &fallback.url, None);
+    let c = Client::with_timeouts(&cfg, Duration::from_millis(250), Duration::from_millis(500))
+        .unwrap()
+        .with_failover_options(None, Duration::from_millis(80));
+
+    assert_eq!(c.stats().await.unwrap()["source"], "fb-init");
+
+    let primary = FakeServer::start_at(
+        primary_addr,
+        vec![
+            Step::get("/v1/health")
+                .delay(Duration::from_millis(50))
+                .json(json!({"status": "ok"})),
+            Step::get("/v1/stats").json(json!({"source": "primary"})),
+        ],
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Two concurrent calls: one probes primary and restores it; the other uses fallback immediately.
+    let (r1, r2) = tokio::join!(c.stats(), c.stats());
+    let sources: Vec<String> = [r1.unwrap(), r2.unwrap()]
+        .into_iter()
+        .map(|v| v["source"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(sources.contains(&"primary".to_owned()), "{sources:?}");
+    assert!(sources.contains(&"fb-concurrent".to_owned()), "{sources:?}");
+
+    primary.assert_done();
+    fallback.assert_done();
+}
+
+#[test]
+fn with_failover_options_is_noop_without_fallback() {
+    let c = Client::new(&config("http://127.0.0.1:1"))
+        .unwrap()
+        .with_failover_options(None, Duration::from_secs(1));
+    assert!(c.fallback_base().is_none());
+    assert!(!c.using_fallback());
 }

@@ -149,15 +149,24 @@ pub struct FakeServer {
 
 impl FakeServer {
     pub fn start(steps: Vec<Step>) -> Self {
-        Self::start_with(steps, false)
+        Self::start_with("127.0.0.1:0", steps, false)
+    }
+
+    /// Starts on an explicit address (e.g. a previously closed port coming back online).
+    pub fn start_at(addr: std::net::SocketAddr, steps: Vec<Step>) -> Self {
+        Self::start_with(addr, steps, false)
     }
 
     /// For clients that send several requests at once: steps match by method and path.
     pub fn start_unordered(steps: Vec<Step>) -> Self {
-        Self::start_with(steps, true)
+        Self::start_with("127.0.0.1:0", steps, true)
     }
 
-    fn start_with(steps: Vec<Step>, unordered: bool) -> Self {
+    fn start_with(
+        addr: impl tokio::net::ToSocketAddrs + Send + 'static,
+        steps: Vec<Step>,
+        unordered: bool,
+    ) -> Self {
         let state = Arc::new(Mutex::new(State {
             steps: steps.into(),
             log: Vec::new(),
@@ -171,7 +180,7 @@ impl FakeServer {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = TcpListener::bind(addr).await.unwrap();
                 tx.send(listener.local_addr().unwrap()).unwrap();
                 loop {
                     let Ok((sock, _)) = listener.accept().await else {

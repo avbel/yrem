@@ -340,3 +340,140 @@ fn values_clap_took_from_env_report_env_origin() {
     let c = Config::resolve(&o, env(&[("XDG_CONFIG_HOME", "/nonexistent")])).unwrap();
     assert_eq!((c.url_origin, c.token_origin), (Origin::Env, Origin::Flag));
 }
+
+#[test]
+fn fallback_flag_beats_env_beats_file() {
+    let d = tmp();
+    let f = write_cfg(
+        &d,
+        "url = \"http://primary\"\n\
+         fallback_url = \"http://file-fb/\"\n\
+         fallback_token = \"file-fb-tok\"\n",
+    );
+    let e = env(&[
+        ("YREM_FALLBACK_URL", "http://env-fb/"),
+        ("YREM_FALLBACK_TOKEN", "env-fb-tok"),
+    ]);
+
+    let o = Overrides {
+        fallback_url: Some("http://flag-fb/".into()),
+        fallback_token: Some("flag-fb-tok".into()),
+        config: Some(f.clone()),
+        ..Overrides::default()
+    };
+    let c = Config::resolve(&o, &e).unwrap();
+    assert_eq!(c.fallback_url.as_deref(), Some("http://flag-fb"));
+    assert_eq!(c.fallback_token.as_deref(), Some("flag-fb-tok"));
+    assert_eq!(
+        (c.fallback_url_origin, c.fallback_token_origin),
+        (Origin::Flag, Origin::Flag)
+    );
+
+    let o_env = Overrides {
+        fallback_url: Some("http://env-via-clap".into()),
+        fallback_token: Some("tok-via-clap".into()),
+        fallback_url_from_env: true,
+        fallback_token_from_env: true,
+        config: Some(f.clone()),
+        ..Overrides::default()
+    };
+    let c = Config::resolve(&o_env, &e).unwrap();
+    assert_eq!(
+        (c.fallback_url_origin, c.fallback_token_origin),
+        (Origin::Env, Origin::Env)
+    );
+
+    let c = Config::resolve(&with_file(&f), &e).unwrap();
+    assert_eq!(c.fallback_url.as_deref(), Some("http://env-fb"));
+    assert_eq!(c.fallback_token.as_deref(), Some("env-fb-tok"));
+    assert_eq!(
+        (c.fallback_url_origin, c.fallback_token_origin),
+        (Origin::Env, Origin::Env)
+    );
+
+    let c = Config::resolve(&with_file(&f), env(&[])).unwrap();
+    assert_eq!(c.fallback_url.as_deref(), Some("http://file-fb"));
+    assert_eq!(c.fallback_token.as_deref(), Some("file-fb-tok"));
+    assert_eq!(
+        (c.fallback_url_origin, c.fallback_token_origin),
+        (Origin::File, Origin::File)
+    );
+}
+
+#[test]
+fn fallback_token_cmd_runs_only_when_fallback_url_is_set() {
+    let d = tmp();
+    let f_no_url = write_cfg(
+        &d,
+        "url = \"http://primary\"\nfallback_token_cmd = \"exit 3\"\n",
+    );
+    let c = Config::resolve(&with_file(&f_no_url), env(&[])).unwrap();
+    assert_eq!(c.fallback_url, None);
+    assert_eq!(c.fallback_token, None);
+    assert_eq!(c.fallback_token_origin, Origin::Unset);
+
+    let d2 = tmp();
+    let f_with_url = write_cfg(
+        &d2,
+        "url = \"http://primary\"\n\
+         fallback_url = \"http://fb\"\n\
+         fallback_token_cmd = \"printf 'fb_tok\\n'\"\n",
+    );
+    let c = Config::resolve(&with_file(&f_with_url), env(&[])).unwrap();
+    assert_eq!(c.fallback_url.as_deref(), Some("http://fb"));
+    assert_eq!(c.fallback_token.as_deref(), Some("fb_tok"));
+    assert_eq!(c.fallback_token_origin, Origin::TokenCmd);
+}
+
+#[test]
+fn debug_does_not_leak_fallback_token() {
+    let o = Overrides {
+        url: Some("http://h".into()),
+        fallback_url: Some("http://fb".into()),
+        fallback_token: Some("super-secret-fallback-token".into()),
+        ..Overrides::default()
+    };
+    let xdg = tmp();
+    let c = Config::resolve(&o, env(&[("XDG_CONFIG_HOME", xdg.to_str().unwrap())])).unwrap();
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("super-secret-fallback-token"), "{dbg}");
+    assert!(dbg.contains("redacted"), "{dbg}");
+}
+
+#[test]
+fn overriding_url_does_not_inherit_file_fallback() {
+    let d = tmp();
+    let f = write_cfg(
+        &d,
+        "url = \"http://prod\"\n\
+         fallback_url = \"http://prod-fb\"\n\
+         fallback_token = \"prod-fb-tok\"\n",
+    );
+
+    // Overriding primary via --url or YREM_URL must not inherit config.toml's fallback.
+    let by_flag = Overrides {
+        url: Some("http://scratch".into()),
+        config: Some(f.clone()),
+        ..Overrides::default()
+    };
+    let c = Config::resolve(&by_flag, env(&[])).unwrap();
+    assert_eq!(c.url, "http://scratch");
+    assert_eq!(c.fallback_url, None);
+    assert_eq!(c.fallback_token, None);
+
+    let c = Config::resolve(&with_file(&f), env(&[("YREM_URL", "http://scratch")])).unwrap();
+    assert_eq!(c.url, "http://scratch");
+    assert_eq!(c.fallback_url, None);
+    assert_eq!(c.fallback_token, None);
+
+    // Overriding --fallback-url must not inherit config.toml's fallback_token.
+    let by_fb_flag = Overrides {
+        fallback_url: Some("http://other-fb".into()),
+        config: Some(f),
+        ..Overrides::default()
+    };
+    let c = Config::resolve(&by_fb_flag, env(&[])).unwrap();
+    assert_eq!(c.fallback_url.as_deref(), Some("http://other-fb"));
+    assert_eq!(c.fallback_token, None);
+    assert_eq!(c.fallback_token_origin, Origin::Unset);
+}

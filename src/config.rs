@@ -13,17 +13,25 @@ struct FileConfig {
     url: Option<String>,
     token: Option<String>,
     token_cmd: Option<String>,
+    fallback_url: Option<String>,
+    fallback_token: Option<String>,
+    fallback_token_cmd: Option<String>,
 }
 
 /// Values given on the command line (clap already folds in `YREM_*`).
 #[derive(Debug, Default, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Overrides {
     pub url: Option<String>,
     pub token: Option<String>,
+    pub fallback_url: Option<String>,
+    pub fallback_token: Option<String>,
     pub config: Option<PathBuf>,
-    /// `url` / `token` came from `YREM_URL` / `YREM_TOKEN` rather than a flag (for `doctor`).
+    /// `url` / `token` / `fallback_*` came from `YREM_*` rather than a flag (for `doctor`).
     pub url_from_env: bool,
     pub token_from_env: bool,
+    pub fallback_url_from_env: bool,
+    pub fallback_token_from_env: bool,
 }
 
 /// Where a resolved value came from, for `doctor`.
@@ -44,6 +52,10 @@ pub struct Config {
     pub token: Option<String>,
     pub url_origin: Origin,
     pub token_origin: Origin,
+    pub fallback_url: Option<String>,
+    pub fallback_token: Option<String>,
+    pub fallback_url_origin: Origin,
+    pub fallback_token_origin: Origin,
     pub file: Option<PathBuf>,
 }
 
@@ -54,6 +66,13 @@ impl std::fmt::Debug for Config {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("url_origin", &self.url_origin)
             .field("token_origin", &self.token_origin)
+            .field("fallback_url", &self.fallback_url)
+            .field(
+                "fallback_token",
+                &self.fallback_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fallback_url_origin", &self.fallback_url_origin)
+            .field("fallback_token_origin", &self.fallback_token_origin)
             .field("file", &self.file)
             .finish()
     }
@@ -119,11 +138,45 @@ impl Config {
             (None, Origin::Unset)
         };
 
+        let (fallback_url, fallback_url_origin) =
+            if let Some(u) = non_empty(overrides.fallback_url.clone()) {
+                (Some(u), flag_or_env(overrides.fallback_url_from_env))
+            } else if let Some(u) = non_empty(env("YREM_FALLBACK_URL")) {
+                (Some(u), Origin::Env)
+            } else if url_origin == Origin::File
+                && let Some(u) = non_empty(file.fallback_url)
+            {
+                (Some(u), Origin::File)
+            } else {
+                (None, Origin::Unset)
+            };
+
+        let (fallback_token, fallback_token_origin) =
+            if let Some(t) = non_empty(overrides.fallback_token.clone()) {
+                (Some(t), flag_or_env(overrides.fallback_token_from_env))
+            } else if let Some(t) = non_empty(env("YREM_FALLBACK_TOKEN")) {
+                (Some(t), Origin::Env)
+            } else if fallback_url_origin == Origin::File
+                && let Some(t) = non_empty(file.fallback_token)
+            {
+                (Some(t), Origin::File)
+            } else if fallback_url_origin == Origin::File
+                && let Some(cmd) = non_empty(file.fallback_token_cmd)
+            {
+                (Some(run_token_cmd(&cmd)?), Origin::TokenCmd)
+            } else {
+                (None, Origin::Unset)
+            };
+
         Ok(Self {
             url: url.trim_end_matches('/').to_owned(),
             token,
             url_origin,
             token_origin,
+            fallback_url: fallback_url.map(|u| u.trim_end_matches('/').to_owned()),
+            fallback_token,
+            fallback_url_origin,
+            fallback_token_origin,
             file: path.filter(|_| loaded),
         })
     }

@@ -23,30 +23,40 @@ Options:
           
           [env: YREM_TOKEN]
 
-      --config <CONFIG>
-          TOML file with url, token and token_cmd; replaces the default location. /dev/null means no file.
-          
-          [env: YREM_CONFIG=]
-
       --domain <DOMAIN>
           Only memories with this domain label.
+
+      --fallback-url <FALLBACK_URL>
+          Fallback server base URL used when the primary URL fails to connect; yrem re-tests the primary at most once every 10 minutes and restores it when available.
+          
+          [env: YREM_FALLBACK_URL=]
+
+      --fallback-token <FALLBACK_TOKEN>
+          Bearer token for the fallback URL (defaults to --token / YREM_TOKEN when unset). Prefer the environment or fallback_token_cmd over the flag.
+          
+          [env: YREM_FALLBACK_TOKEN]
 
       --memory-type <MEMORY_TYPE>
           Only memories of this type.
           
           [possible values: semantic, episodic, procedural]
 
-      --pretty
-          Pretty-print JSON
-
-      --compact
-          Compact JSON
+      --config <CONFIG>
+          TOML file with url, token, token_cmd, fallback_url, fallback_token and fallback_token_cmd; replaces the default location. /dev/null means no file.
+          
+          [env: YREM_CONFIG=]
 
       --since <SINCE>
           Only memories created at or after this time, filtered client-side. RFC 3339 with offset, YYYY-MM-DD (UTC), unix seconds, or a span back from now (7d, 12h, 30m, 2w).
 
+      --pretty
+          Pretty-print JSON
+
       --until <UNTIL>
           Only memories created at or before this time, filtered client-side. Same formats as --since.
+
+      --compact
+          Compact JSON
 
       --min-score-ratio <MIN_SCORE_RATIO>
           Above 0 up to 1.0; drop hits scoring below this fraction of the top hit.

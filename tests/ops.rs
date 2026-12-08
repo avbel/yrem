@@ -34,6 +34,10 @@ fn app(srv: &FakeServer) -> App {
         token: Some(TOKEN.into()),
         url_origin: Origin::Flag,
         token_origin: Origin::Flag,
+        fallback_url: None,
+        fallback_token: None,
+        fallback_url_origin: Origin::Unset,
+        fallback_token_origin: Origin::Unset,
         file: None,
     };
     App::new(Client::new(&config).unwrap())

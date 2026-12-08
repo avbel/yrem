@@ -4,7 +4,7 @@ OUTPUT
   Every command prints one JSON document on stdout: pretty when stdout is a terminal, compact when piped (override with --pretty / --compact). Diagnostics and errors go to stderr; a failed command also prints {"error", "exit_code"} on stdout.
 
 CONFIG
-  Highest priority first: flags (--url, --token, --config), environment (YREM_URL, YREM_TOKEN, YREM_CONFIG; YANTRIKDB_SERVER_URL and YANTRIKDB_TOKEN as fallbacks), then $XDG_CONFIG_HOME/yrem/config.toml (default ~/.config/yrem/config.toml) with keys url, token and token_cmd. token_cmd is a shell command whose stdout is the token, used when no token is set elsewhere. One token grants access to one database; a namespace is only a row-level tag inside it.
+  Highest priority first: flags (--url, --token, --fallback-url, --fallback-token, --config), environment (YREM_URL, YREM_TOKEN, YREM_FALLBACK_URL, YREM_FALLBACK_TOKEN, YREM_CONFIG; YANTRIKDB_SERVER_URL and YANTRIKDB_TOKEN as fallbacks), then $XDG_CONFIG_HOME/yrem/config.toml (default ~/.config/yrem/config.toml) with keys url, token, token_cmd, fallback_url, fallback_token and fallback_token_cmd. token_cmd is a shell command whose stdout is the token, used when no token is set elsewhere. When fallback_url is set and the primary URL cannot be reached, yrem switches to fallback_url (reusing token unless fallback_token is set), records the switch in YREM_FAILOVER_STATE_DIR (default $XDG_CACHE_HOME/yrem/failover; off for in-memory only), and probes the primary at most once every 10 minutes to restore it when available. One token grants access to one database; a namespace is only a row-level tag inside it.
 
 OUTBOX
   A remember or correct that finds the server unavailable is kept in YREM_OUTBOX_DIR (default $XDG_STATE_HOME/yrem/outbox, ~/.local/state/yrem/outbox; off turns it off) and exits 8; queued writes are sent after the next successful write and at hook session start.
@@ -58,8 +58,18 @@ Options:
           
           [env: YREM_TOKEN]
 
+      --fallback-url <FALLBACK_URL>
+          Fallback server base URL used when the primary URL fails to connect; yrem re-tests the primary at most once every 10 minutes and restores it when available.
+          
+          [env: YREM_FALLBACK_URL=]
+
+      --fallback-token <FALLBACK_TOKEN>
+          Bearer token for the fallback URL (defaults to --token / YREM_TOKEN when unset). Prefer the environment or fallback_token_cmd over the flag.
+          
+          [env: YREM_FALLBACK_TOKEN]
+
       --config <CONFIG>
-          TOML file with url, token and token_cmd; replaces the default location. /dev/null means no file.
+          TOML file with url, token, token_cmd, fallback_url, fallback_token and fallback_token_cmd; replaces the default location. /dev/null means no file.
           
           [env: YREM_CONFIG=]
 

@@ -22,8 +22,11 @@ fn command(url: &str) -> tokio::process::Command {
             .env("YREM_TOKEN", TOKEN)
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("YREM_OUTBOX_DIR", "off")
+            .env("YREM_FAILOVER_STATE_DIR", "off")
             .env_remove("YANTRIKDB_SERVER_URL")
             .env_remove("YANTRIKDB_TOKEN")
+            .env_remove("YREM_FALLBACK_URL")
+            .env_remove("YREM_FALLBACK_TOKEN")
             .env_remove("YREM_CONFIG");
     })
 }
@@ -560,10 +563,13 @@ async fn missing_config_fails_fast() {
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_yrem"))
         .arg("mcp")
         .env_remove("YREM_URL")
+        .env_remove("YREM_FALLBACK_URL")
+        .env_remove("YREM_FALLBACK_TOKEN")
         .env_remove("YANTRIKDB_SERVER_URL")
         .env_remove("YREM_CONFIG")
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("YREM_OUTBOX_DIR", "off")
+        .env("YREM_FAILOVER_STATE_DIR", "off")
         .stdin(Stdio::null())
         .output()
         .await

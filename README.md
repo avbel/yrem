@@ -42,12 +42,18 @@ Resolution order: command-line flags > environment > config file.
 | Server URL | `--url` | `YREM_URL` (fallback `YANTRIKDB_SERVER_URL`) | `url` |
 | Token | `--token` | `YREM_TOKEN` (fallback `YANTRIKDB_TOKEN`) | `token` |
 | Token command | — | — | `token_cmd` |
+| Fallback server URL | `--fallback-url` | `YREM_FALLBACK_URL` | `fallback_url` |
+| Fallback token (defaults to `token`) | `--fallback-token` | `YREM_FALLBACK_TOKEN` | `fallback_token` |
+| Fallback token command | — | — | `fallback_token_cmd` |
 | Config file | `--config` | `YREM_CONFIG` | — |
+| Failover state directory, `off` for in-memory only | — | `YREM_FAILOVER_STATE_DIR` | — |
 | [Outbox](#outbox) directory, `off` to disable | — | `YREM_OUTBOX_DIR` | — |
 
 `YREM_HARNESS` (see [Which agent wrote it](#which-agent-wrote-it)) and `YREM_HOME_NAMESPACE` (see [Project and briefing](#project-and-briefing)) are environment-only.
 
 Config file: `$XDG_CONFIG_HOME/yrem/config.toml`, default `~/.config/yrem/config.toml`. Unknown keys are rejected.
+
+When `fallback_url` is set and the primary URL fails to connect (refused, unreachable, DNS, TLS or connect timeout), yrem retries on `fallback_url` (using `fallback_token` if set, otherwise `token`) and, when the fallback responds, saves the active-fallback state under `YREM_FAILOVER_STATE_DIR` (default `$XDG_CACHE_HOME/yrem/failover`, `~/.cache/yrem/failover`) so CLI commands, hooks and `yrem mcp` share it. Overriding `--url` or `YREM_URL` does not inherit `fallback_url` from `config.toml`. While on fallback, calls go straight to `fallback_url` and probe the primary's `/v1/health` at most once every 10 minutes; as soon as a probe succeeds, yrem restores the primary URL.
 
 Keep the token out of the file by storing it in the keychain:
 
@@ -57,6 +63,7 @@ security add-generic-password -s yrem -a "$USER" -w 'ydb_...'
 
 ```toml
 url = "http://nas.lan:7438"
+fallback_url = "http://100.64.0.10:7438"
 token_cmd = "security find-generic-password -s yrem -w"
 ```
 

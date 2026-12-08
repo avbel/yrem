@@ -36,12 +36,16 @@ compact when piped (override with --pretty / --compact). Diagnostics and errors 
 stderr; a failed command also prints {\"error\", \"exit_code\"} on stdout.
 
 CONFIG
-  Highest priority first: flags (--url, --token, --config), environment (YREM_URL, \
-YREM_TOKEN, YREM_CONFIG; YANTRIKDB_SERVER_URL and YANTRIKDB_TOKEN as fallbacks), then \
-$XDG_CONFIG_HOME/yrem/config.toml (default ~/.config/yrem/config.toml) with keys url, token \
-and token_cmd. token_cmd is a shell command whose stdout is the token, used when no token \
-is set elsewhere. One token grants access to one database; a namespace is only a row-level \
-tag inside it.
+  Highest priority first: flags (--url, --token, --fallback-url, --fallback-token, --config), \
+environment (YREM_URL, YREM_TOKEN, YREM_FALLBACK_URL, YREM_FALLBACK_TOKEN, YREM_CONFIG; \
+YANTRIKDB_SERVER_URL and YANTRIKDB_TOKEN as fallbacks), then $XDG_CONFIG_HOME/yrem/config.toml \
+(default ~/.config/yrem/config.toml) with keys url, token, token_cmd, fallback_url, \
+fallback_token and fallback_token_cmd. token_cmd is a shell command whose stdout is the token, \
+used when no token is set elsewhere. When fallback_url is set and the primary URL cannot be \
+reached, yrem switches to fallback_url (reusing token unless fallback_token is set), records the \
+switch in YREM_FAILOVER_STATE_DIR (default $XDG_CACHE_HOME/yrem/failover; off for in-memory \
+only), and probes the primary at most once every 10 minutes to restore it when available. One \
+token grants access to one database; a namespace is only a row-level tag inside it.
 
 OUTBOX
   A remember or correct that finds the server unavailable is kept in YREM_OUTBOX_DIR \
@@ -113,10 +117,27 @@ pub struct Global {
         hide_env_values = true
     )]
     pub token: Option<String>,
+    /// Fallback server URL.
+    #[arg(
+        long,
+        long_help = "Fallback server base URL used when the primary URL fails to connect; yrem re-tests the primary at most once every 10 minutes and restores it when available.",
+        global = true,
+        env = "YREM_FALLBACK_URL"
+    )]
+    pub fallback_url: Option<String>,
+    /// Fallback database token.
+    #[arg(
+        long,
+        long_help = "Bearer token for the fallback URL (defaults to --token / YREM_TOKEN when unset). Prefer the environment or fallback_token_cmd over the flag.",
+        global = true,
+        env = "YREM_FALLBACK_TOKEN",
+        hide_env_values = true
+    )]
+    pub fallback_token: Option<String>,
     /// Config file.
     #[arg(
         long,
-        long_help = "TOML file with url, token and token_cmd; replaces the default location. /dev/null means no file.",
+        long_help = "TOML file with url, token, token_cmd, fallback_url, fallback_token and fallback_token_cmd; replaces the default location. /dev/null means no file.",
         global = true,
         env = "YREM_CONFIG"
     )]
@@ -394,13 +415,28 @@ pub struct CallArgs {
 pub async fn run() -> ExitCode {
     let matches = Cli::command().get_matches();
     let from_env = |id: &str| matches.value_source(id) == Some(ValueSource::EnvVariable);
-    let (url_from_env, token_from_env) = (from_env("url"), from_env("token"));
+    let url_from_env = from_env("url");
+    let token_from_env = from_env("token");
+    let fallback_url_from_env = from_env("fallback_url");
+    let fallback_token_from_env = from_env("fallback_token");
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
     let stdout_is_protocol = matches!(cli.command, Command::Mcp);
-    match execute(cli, url_from_env, token_from_env).await {
+    let format = Format::detect(cli.global.pretty, cli.global.compact);
+    let overrides = Overrides {
+        url: cli.global.url,
+        token: cli.global.token,
+        fallback_url: cli.global.fallback_url,
+        fallback_token: cli.global.fallback_token,
+        config: cli.global.config,
+        url_from_env,
+        token_from_env,
+        fallback_url_from_env,
+        fallback_token_from_env,
+    };
+    match execute(cli.command, format, overrides).await {
         Ok(code) => code,
         Err(e) => report(&e, stdout_is_protocol),
     }
@@ -430,21 +466,17 @@ fn report(e: &anyhow::Error, stdout_is_protocol: bool) -> ExitCode {
     code
 }
 
-async fn execute(cli: Cli, url_from_env: bool, token_from_env: bool) -> anyhow::Result<ExitCode> {
-    let format = Format::detect(cli.global.pretty, cli.global.compact);
-    let overrides = Overrides {
-        url: cli.global.url,
-        token: cli.global.token,
-        config: cli.global.config,
-        url_from_env,
-        token_from_env,
-    };
-    if let Command::Hook(h) = &cli.command {
+async fn execute(
+    command: Command,
+    format: Format,
+    overrides: Overrides,
+) -> anyhow::Result<ExitCode> {
+    if let Command::Hook(h) = &command {
         crate::hook::run(&overrides, h.event, h.harness, h.detach).await;
         return Ok(ExitCode::SUCCESS);
     }
     let config = Config::load(&overrides)?;
-    if let Command::Doctor = cli.command {
+    if let Command::Doctor = command {
         let report = doctor::run(&config).await;
         output::print(&report, format);
         return Ok(ExitCode::SUCCESS);
@@ -455,7 +487,7 @@ async fn execute(cli: Cli, url_from_env: bool, token_from_env: bool) -> anyhow::
     let app = App::new(client)
         .with_outbox(outbox)
         .with_harness(Some(harness::for_cli(&env)));
-    let value = match cli.command {
+    let value = match command {
         Command::Mcp => {
             let namespace = std::env::current_dir()
                 .ok()

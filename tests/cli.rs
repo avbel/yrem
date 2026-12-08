@@ -49,9 +49,12 @@ fn base(url: Option<&str>) -> Command {
         .env_remove("YREM_HARNESS")
         .env_remove("YREM_URL")
         .env_remove("YREM_TOKEN")
+        .env_remove("YREM_FALLBACK_URL")
+        .env_remove("YREM_FALLBACK_TOKEN")
         .env_remove("RUST_LOG")
         .env("NO_COLOR", "1")
-        .env("YREM_OUTBOX_DIR", "off");
+        .env("YREM_OUTBOX_DIR", "off")
+        .env("YREM_FAILOVER_STATE_DIR", "off");
     if let Some(url) = url {
         c.env("YREM_URL", url).env("YREM_TOKEN", TOKEN);
     }
@@ -1205,6 +1208,72 @@ fn doctor_server_down_is_ok_false_exit_0() {
     assert_eq!(v["connectivity"]["ok"], false);
     assert_eq!(v["unsupported"], json!([]));
     assert!(!out.stdout.contains(TOKEN));
+}
+
+#[test]
+fn doctor_reports_fallback_and_redacts_fallback_token() {
+    let primary = dead_url();
+    let fb_token = "ydb_fallback_secret_tok";
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/health/deep")
+            .auth(Some(&format!("Bearer {fb_token}")))
+            .fixture("health_deep"),
+        Step::get("/v1/conflicts?limit=1")
+            .auth(Some(&format!("Bearer {fb_token}")))
+            .fixture("conflicts"),
+        Step::post("/v1/correct")
+            .auth(Some(&format!("Bearer {fb_token}")))
+            .fixture("correct"),
+        Step::post("/v1/graph")
+            .auth(Some(&format!("Bearer {fb_token}")))
+            .fixture("graph_edges"),
+    ]);
+    let mut c = base(Some(&primary));
+    c.env("YREM_FALLBACK_URL", &fallback.url)
+        .env("YREM_FALLBACK_TOKEN", fb_token)
+        .arg("doctor");
+    let out = run(c, None);
+    let v = ok(&out);
+    fallback.assert_done();
+    assert!(
+        !out.stdout.contains(fb_token),
+        "token leaked: {}",
+        out.stdout
+    );
+    assert!(!out.stderr.contains(fb_token));
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["config"]["fallback_url"], fallback.url);
+    assert_eq!(v["config"]["fallback_url_from"], "env");
+    assert_eq!(v["config"]["fallback_token"], "<redacted>");
+    assert_eq!(v["config"]["fallback_token_from"], "env");
+    assert_eq!(v["connectivity"]["ok"], true);
+    assert_eq!(v["connectivity"]["using_fallback"], true);
+    assert_eq!(v["connectivity"]["active_url"], fallback.url);
+}
+
+#[test]
+fn cli_failover_persists_across_invocations() {
+    let dir = temp_dir("failover");
+    let primary = dead_url();
+    let fallback = FakeServer::start(vec![
+        Step::get("/v1/stats").json(json!({"memories": 1})),
+        Step::get("/v1/stats").json(json!({"memories": 2})),
+    ]);
+    for expected in [1, 2] {
+        let mut c = base(Some(&primary));
+        c.env("YREM_FAILOVER_STATE_DIR", &dir).args([
+            "--fallback-url",
+            &fallback.url,
+            "memory",
+            "stats",
+        ]);
+        let v = ok(&run(c, None));
+        assert_eq!(v["memories"], expected);
+    }
+    fallback.assert_done();
+    let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------ config file
