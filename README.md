@@ -198,6 +198,7 @@ yrem forget 01JD3K... --cascade     # also the memories a server merge was made 
 # Inspect
 yrem memory get 01JD3K...
 yrem memory current --namespace payments
+yrem memory current --namespace fluidd --query "prod deploy"   # newest row on that topic
 yrem memory list --namespace payments --limit 20
 yrem memory stats
 yrem memory gaps
@@ -206,7 +207,7 @@ yrem memory gaps
 yrem graph relate --src payments --dst postgres --rel-type uses --weight 0.9
 yrem graph edges --entity payments
 
-# Consolidate and review conflicts
+# Review conflicts (think never merges unless --consolidate)
 yrem think
 yrem conflict list --status open
 yrem conflict resolve <conflict-id> --strategy keep_b --note "newer decision"
@@ -311,6 +312,8 @@ Every write yrem makes carries `metadata.harness`: `remember` (each memory of a 
 3. Forget the old memory.
 
 The write happens before the forget, so a failure can leave a duplicate but never loses data. If the forget fails, yrem returns both rids and exits with code 6; retry with `yrem forget <old_rid>`.
+
+`reason` is optional (default `updated`). A rid that is no longer active (already corrected, or merged into another row) is refused with exit 2 instead of being corrected a second time, which left two active successors of one fact; the error names the merge when there is one. A queued correction of such a rid is dropped from the outbox.
 
 The replacement keeps the old `created_at`, so redacting a memory does not make it look new to anything that sorts by date (its rid is new, so `memory list --desc` still shows it among the newest rows).
 
@@ -421,6 +424,7 @@ Maintenance lines (`YREM_HOOK_MAINTENANCE`): `daily` (the default) shows open co
 - `skip_reinforce` goes with every recall the hooks make. By default the server strengthens whatever a recall returns, and a prompt asks for 10 candidates and injects at most 3. So does `expand_entities: false`, which keeps the hooks out of the server's small pool of expanded recalls.
 - Sessions driven by a machine get neither briefing nor recall, no tracked server session and no `think` at the end, and nothing is captured: Claude Code with `CLAUDE_CODE_ENTRYPOINT` starting with `sdk`, agent-team teammates (`teamName` on their transcript records), and Codex `codex exec` runs and subagents (read from `session_meta` at the head of `transcript_path`). A session whose first prompt only points at a brief file ("Read .task-536.brief.md and carry it out exactly") is a worker started by another agent: it gets the briefing and recall, but its prompts are not captured.
 - Capture writes to the project the session started in (recorded at session start): by session end the working directory may have moved to a scratch directory. A session with no project captures nothing instead of writing to `default`. Lines with an IPv4 address, an SSH public key or the word password are never sent, whatever the secret guard says. A turn is dropped when every sentence asks for work or asks a question: it ends with `?`, or opens with how, why, is, are, does or did (or with can, could, would or will before a pronoun: `can we run it`), has no strong rule word after it (never, always, must, should, only, …) and is not a heading with a `:` (`why is CI red on main` is a question; `Will owns the billing service` and `How to deploy: run make deploy` are kept). A `.` inside a path does not end a sentence.
+- `think` never consolidates unless asked: the session-end hook only with `YREM_HOOK_CONSOLIDATE=1`, the CLI only with `yrem think --consolidate`, the MCP tool never. yantrikdb-server also merges on two timers of its own, on by default: `[background] consolidation_interval_minutes` (30) and the `[maintenance]` cycle (every 10 minutes, its `think` cannot be switched off alone). Merges joined unrelated curated facts with ` | ` and revived corrected text, so set `consolidation_interval_minutes = 0` and `[maintenance] enabled = false` in the server's config.
 - The session-end `think` runs without consolidation unless `YREM_HOOK_CONSOLIDATE=1`. The server has no filter that keeps auto-captured prompts out of a merge, and labels every merge `source=user`: in one week 30 of 44 merges were made only of captured prompts, and one buried a curated fact.
 - Rows stored with `--sensitive` (`metadata.sensitive`) are never injected, in the briefing or on a prompt, and neither is a merge made from one (see [Private data protection](#private-data-protection)).
 
@@ -444,7 +448,7 @@ The numbers come from replaying real prompts against a real store (see `src/hook
 | `YREM_HOOK_NAMESPACE` | — | An explicit namespace: the project, and a filter for recall. Unset: the project comes from `cwd`. |
 | `YREM_HOME_NAMESPACE` | `home` | Project of a session started in `$HOME` itself. |
 | `YREM_HARNESS` | — | Overrides the harness label stored in `metadata.harness`, for the CLI, the hooks and `yrem mcp`. |
-| `YREM_HOOK_NAMESPACE_ALIASES` | — | `old=new,old2=new2`: directory name of a renamed repository to its project name, e.g. `bw-lite-desktop=vaultkeeper`. |
+| `YREM_HOOK_NAMESPACE_ALIASES` | — | `old=new,old2=new2`: directory name of a renamed repository to its project name, e.g. `bw-lite-desktop=vaultkeeper`. The CLI and the MCP server apply it to every namespace a caller names too. |
 | `YREM_HOOK_DIGEST` | `1` | Inject the briefing. |
 | `YREM_HOOK_DECISIONS` | `5` | Live decisions of the project in the briefing; `0` skips the listing. |
 | `YREM_HOOK_OTHER_PROJECTS` | `0` | Recent rows of other namespaces added to the project's decisions. |

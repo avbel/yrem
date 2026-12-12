@@ -846,7 +846,7 @@ fn exit_code_2_ops_validation() {
         vec!["recall", "q", "--since", "whenever"],
         vec!["remember", "  "],
         vec!["forget", " "],
-        vec!["correct", "r", "--reason", " "],
+        vec!["correct", "r", "--new-text", " "],
         vec!["memory", "current", "--namespace", ""],
     ] {
         let out = yrem(&srv, &args);

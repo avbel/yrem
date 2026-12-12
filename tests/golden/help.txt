@@ -30,7 +30,7 @@ Commands:
   recall     Semantic search over memories
   forget     Delete a memory by rid
   correct    Replace a stored fact that changed
-  think      Consolidate memories and detect conflicts
+  think      Detect conflicts; with --consolidate, also merge similar memories
   graph      Entity graph
   conflict   Conflicts between stored facts
   session    Session briefing, capture and tracking

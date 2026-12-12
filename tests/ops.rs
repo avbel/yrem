@@ -516,10 +516,10 @@ async fn forget_fixture() {
 async fn think_fixture_rounds_floats() {
     let srv = FakeServer::start(vec![
         Step::post("/v1/think")
-            .body(|b| b == &json!({}))
+            .body(|b| b == &json!({"run_consolidation": false}))
             .fixture("think"),
     ]);
-    let out = app(&srv).think(ThinkArgs {}).await.unwrap();
+    let out = app(&srv).think(ThinkArgs::default()).await.unwrap();
     srv.assert_done();
     assert_eq!(out["conflicts_found"], 1);
     assert_eq!(out["triggers"][0]["urgency"], 1.0);
@@ -863,6 +863,7 @@ async fn memory_current_fixture() {
     let out = app(&srv)
         .memory_current(MemoryCurrentArgs {
             namespace: s("payments"),
+            query: None,
         })
         .await
         .unwrap();
@@ -1073,7 +1074,7 @@ async fn call_unknown_tool_and_bad_args_are_invalid() {
         ("recall", json!("not an object")),
         ("recall", json!({"query": "q", "order": "sideways"})),
         ("forget", json!({})),
-        ("correct", json!({"rid": "r"})),
+        ("correct", json!({"reason": "r"})),
         ("conflict_resolve", json!({"id": "c", "strategy": "nope"})),
         ("memory_current", Value::Null),
     ] {
@@ -1273,7 +1274,7 @@ async fn validation_errors_send_nothing() {
 
     let cor = || CorrectArgs {
         rid: s("r"),
-        reason: s("why"),
+        reason: Some(s("why")),
         ..CorrectArgs::default()
     };
     invalid(
@@ -1285,9 +1286,10 @@ async fn validation_errors_send_nothing() {
         .await,
     );
     invalid(
-        "correct empty reason",
+        "correct new_text and text differ",
         a.correct(CorrectArgs {
-            reason: s(" "),
+            new_text: Some(s("a")),
+            text: Some(s("b")),
             ..cor()
         })
         .await,
@@ -1412,8 +1414,11 @@ async fn validation_errors_send_nothing() {
     );
     invalid(
         "memory_current empty ns",
-        a.memory_current(MemoryCurrentArgs { namespace: s(" ") })
-            .await,
+        a.memory_current(MemoryCurrentArgs {
+            namespace: s(" "),
+            query: None,
+        })
+        .await,
     );
 
     assert!(
@@ -1432,7 +1437,7 @@ async fn clamping_other_ops() {
     let a = app(&srv);
     a.correct(CorrectArgs {
         rid: s("r"),
-        reason: s("why"),
+        reason: Some(s("why")),
         new_importance: Some(3.0),
         new_valence: Some(-9.0),
         ..CorrectArgs::default()
@@ -1460,7 +1465,7 @@ async fn clamping_other_ops() {
 fn correct_args() -> CorrectArgs {
     CorrectArgs {
         rid: s(OLD_RID),
-        reason: s("database upgraded"),
+        reason: Some(s("database upgraded")),
         ..CorrectArgs::default()
     }
 }
@@ -3634,7 +3639,7 @@ async fn writes_the_server_cannot_take_are_queued_and_sent_after_the_next_write(
     assert_eq!(out["pending"], 1);
     let fix = CorrectArgs {
         rid: s("r1"),
-        reason: s("moved"),
+        reason: Some(s("moved")),
         new_text: Some(s("Releases ship on Wednesdays")),
         ..CorrectArgs::default()
     };
@@ -3691,7 +3696,7 @@ async fn a_cascade_cut_short_after_the_correction_queues_the_forgets() {
     let queue = outbox("cascade");
     let args = CorrectArgs {
         rid: s("m"),
-        reason: s("redacted"),
+        reason: Some(s("redacted")),
         new_text: Some(s("Clean text")),
         cascade: true,
         ..CorrectArgs::default()
@@ -3933,5 +3938,147 @@ async fn a_write_refused_for_capacity_is_queued_too() {
         .await
         .unwrap();
     assert_eq!(out["queued"], true, "{out}");
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn think_consolidates_only_when_asked() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/think")
+            .body(|b| b == &json!({"run_consolidation": true}))
+            .fixture("think"),
+    ]);
+    app(&srv)
+        .think(ThinkArgs { consolidate: true })
+        .await
+        .unwrap();
+    srv.assert_done();
+}
+
+fn memory_with(status: &str, into: Option<&str>) -> Value {
+    let mut m = support::fake_server::fixture("memory_get")["response"].clone();
+    m["consolidation_status"] = json!(status);
+    m["consolidated_into"] = json!(into);
+    m
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn correct_refuses_a_corrected_rid() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct").fixture("correct"),
+        Step::get(&memory_path()).json(memory_with("tombstoned", None)),
+    ]);
+    let err = app(&srv).correct(correct_args()).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+    assert!(
+        msg.contains("tombstoned") && msg.contains("active row"),
+        "{msg}"
+    );
+    assert_eq!(srv.calls().len(), 2, "no remember, no forget");
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn correct_refuses_a_merged_rid_and_names_the_merge() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct").fixture("correct"),
+        Step::get(&memory_path()).json(memory_with("consolidated", Some("m-1"))),
+    ]);
+    let err = app(&srv).correct(correct_args()).await.unwrap_err();
+    assert!(err.to_string().contains("merged into m-1"), "{err}");
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn correct_without_reason_and_with_both_text_names() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct")
+            .body(|b| b["reason"] == "updated" && b["new_text"] == "PG 17")
+            .json(json!({"new_rid": "n1"})),
+    ]);
+    let args: CorrectArgs = serde_json::from_value(json!({
+        "rid": OLD_RID, "new_text": "PG 17", "text": "PG 17"
+    }))
+    .unwrap();
+    app(&srv).correct(args).await.unwrap();
+    srv.assert_done();
+}
+
+fn recall_hit(rid: &str, text: &str) -> Value {
+    json!({"rid": rid, "text": text, "score": 0.5})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_current_with_query_returns_the_newest_row_on_the_topic() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/recall")
+            .body(|b| b["namespace"] == "fluidd" && b["skip_reinforce"] == true)
+            .json(json!({"results": [
+                recall_hit("01a20000-0000-7000-8000-000000000001", "Fluidd prod deploy 2026-12-08 ~08:10 UTC: at 99cc06dd"),
+                recall_hit("01a30000-0000-7000-8000-000000000001", "Fluidd launch decided 2026-11-23 by Alexandre"),
+                recall_hit("01a29000-0000-7000-8000-000000000001", "Fluidd prod deploy 2026-12-11 ~06:28 UTC: at fcad7650"),
+            ]})),
+    ]);
+    let out = app(&srv)
+        .memory_current(MemoryCurrentArgs {
+            namespace: s("fluidd"),
+            query: Some(s("prod deploy")),
+        })
+        .await
+        .unwrap();
+    assert!(
+        out["current"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fcad7650"),
+        "{out}"
+    );
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn memory_current_without_a_topic_returns_the_best_hit() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(json!({"results": [
+        recall_hit("01a20000-0000-7000-8000-000000000001", "Payments uses PostgreSQL"),
+        recall_hit("01a30000-0000-7000-8000-000000000001", "Payments team moved to Berlin"),
+    ]}))]);
+    let out = app(&srv)
+        .memory_current(MemoryCurrentArgs {
+            namespace: s("payments"),
+            query: Some(s("database")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["current"]["text"], "Payments uses PostgreSQL");
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn named_namespaces_go_through_the_aliases() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/remember")
+            .body(|b| b["namespace"] == "fluidd")
+            .json(json!({"rid": NEW_RID})),
+        Step::post("/v1/recall")
+            .body(|b| b["namespace"] == "fluidd")
+            .json(json!({"results": []})),
+    ]);
+    let a = app(&srv).with_namespace_aliases(vec![(s("fluidd-app"), s("fluidd"))]);
+    a.remember(RememberArgs {
+        text: Some(s("Fluidd uses Camoufox for JS-rendered sources")),
+        namespace: Some(s("fluidd-app")),
+        force: true,
+        ..RememberArgs::default()
+    })
+    .await
+    .unwrap();
+    a.recall(RecallArgs {
+        query: s("camoufox"),
+        namespace: Some(s("fluidd-app")),
+        ..RecallArgs::default()
+    })
+    .await
+    .unwrap();
     srv.assert_done();
 }

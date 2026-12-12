@@ -150,7 +150,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Consolidate memories and detect conflicts.",
+        description = "Detect conflicts between stored facts. Never merges memories.",
         input_schema = compact_schema::<ThinkArgs>(),
         annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false)
     )]

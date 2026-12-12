@@ -200,7 +200,7 @@ metadata_merge is only available through `yrem call` and MCP; it is merged into 
 record's metadata."
     )]
     Correct(CorrectArgs),
-    /// Consolidate memories and detect conflicts.
+    /// Detect conflicts; with --consolidate, also merge similar memories.
     Think(ThinkArgs),
     /// Entity graph.
     #[command(
@@ -486,7 +486,8 @@ async fn execute(
     let env = |k: &str| std::env::var(k).ok();
     let app = App::new(client)
         .with_outbox(outbox)
-        .with_harness(Some(harness::for_cli(&env)));
+        .with_harness(Some(harness::for_cli(&env)))
+        .with_namespace_aliases(crate::hook::Settings::from_env(&env).aliases);
     let value = match command {
         Command::Mcp => {
             let namespace = std::env::current_dir()

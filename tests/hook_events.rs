@@ -2313,8 +2313,12 @@ fn a_typed_prompt_keeps_the_usual_floor() {
 #[test]
 fn a_queued_prompt_needs_a_closer_match() {
     let srv = FakeServer::start(vec![
-        Step::post("/v1/recall").json(recall(&[hit("near", "Payments uses PostgreSQL", 0.6)])),
-        Step::post("/v1/recall").json(recall(&[hit("close", "Payments DB is PostgreSQL 17", 0.7)])),
+        Step::post("/v1/recall").json(recall(&[hit("near", "Payments uses PostgreSQL", 0.52)])),
+        Step::post("/v1/recall").json(recall(&[hit(
+            "close",
+            "Payments DB is PostgreSQL 17",
+            0.58,
+        )])),
     ]);
     let env = Env::new(&srv.url, "queued");
     // Claude Code runs the hook before it writes a queued prompt: the newest prompt record is
@@ -2334,10 +2338,60 @@ fn a_queued_prompt_needs_a_closer_match() {
     assert_eq!(
         env.hook("prompt", "claude", &ev("q1")),
         "",
-        "0.60 is enough for a typed prompt, not for one queued mid-turn"
+        "0.52 is enough for a typed prompt, not for one queued mid-turn"
     );
     let ctx = context(&env.hook("prompt", "claude", &ev("q2")), "UserPromptSubmit");
     assert!(ctx.contains("PostgreSQL 17"), "{ctx}");
+    srv.assert_done();
+}
+
+#[test]
+fn a_prompt_queued_in_a_long_turn_is_still_queued() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[hit(
+        "near",
+        "Payments uses PostgreSQL",
+        0.52,
+    )]))]);
+    let env = Env::new(&srv.url, "queued-long");
+    // The typed prompt that started the turn sits behind more tool output than the hook reads
+    // from the end of the transcript (0.5-26 MB in real long turns).
+    let output = "x".repeat(400 * 1024);
+    let path = write_transcript(
+        &env.dir,
+        &[
+            json!({"type": "user", "promptSource": "typed",
+                   "message": {"role": "user", "content": "build the payments report"}}),
+            json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": output}]}}),
+        ],
+    );
+    let ev = json!({"session_id": "q1", "prompt": PROMPT, "transcript_path": path});
+    assert_eq!(env.hook("prompt", "claude", &ev), "");
+    srv.assert_done();
+}
+
+#[test]
+fn a_transcript_without_prompt_sources_is_not_taken_for_queued() {
+    let srv = FakeServer::start(vec![Step::post("/v1/recall").json(recall(&[hit(
+        "near",
+        "Payments uses PostgreSQL",
+        0.52,
+    )]))]);
+    let env = Env::new(&srv.url, "no-source");
+    let output = "x".repeat(400 * 1024);
+    let path = write_transcript(
+        &env.dir,
+        &[
+            json!({"type": "user", "message": {"role": "user", "content": "build the payments report"}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": output}]}}),
+        ],
+    );
+    let ev = json!({"session_id": "n1", "prompt": PROMPT, "transcript_path": path});
+    let ctx = context(&env.hook("prompt", "claude", &ev), "UserPromptSubmit");
+    assert!(ctx.contains("PostgreSQL"), "{ctx}");
     srv.assert_done();
 }
 

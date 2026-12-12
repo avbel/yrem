@@ -264,18 +264,23 @@ fn is_briefed_session(path: &Path) -> bool {
 /// Claude Code writes a typed prompt or an accepted suggestion before it runs the prompt hook,
 /// and a queued one after (34 ms to 2.7 s later in real transcripts). So the newest prompt
 /// record names the prompt's source only when it holds the same text; when it holds another
-/// prompt, this one is still queued. `None` when the transcript records no prompt source
-/// (older Claude Code, other harnesses) within its tail.
+/// prompt, this one is still queued.
+///
+/// A tail with no prompt record at all also means queued when the session records prompt
+/// sources: the typed prompt would be in the tail, and messages queued during a long turn sat
+/// 0.5-26 MB after the last typed one (24 of 25 in the week of 2026-12-12). `None` when the
+/// transcript records no prompt source (older Claude Code, other harnesses).
 #[must_use]
 pub fn prompt_source(path: &Path, prompt: &str) -> Option<String> {
     let raw = read_tail(path, PROMPT_TAIL_BYTES)?;
-    let newest = raw
+    let Some(newest) = raw
         .lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
-        .find(|r| {
-            r.get("type").and_then(Value::as_str) == Some("user") && r.get("promptSource").is_some()
-        })?;
+        .find(is_prompt_record)
+    else {
+        return records_prompt_source(path).then(|| "queued".to_owned());
+    };
     let source = newest.get("promptSource")?.as_str()?.to_owned();
     let typed = |t: &str| strip_harness(t).unwrap_or_else(|| collapse(t));
     let prompt = typed(prompt);
@@ -284,6 +289,18 @@ pub fn prompt_source(path: &Path, prompt: &str) -> Option<String> {
     let same =
         user_text(&newest).is_some_and(|t| !prompt.is_empty() && typed(&t).ends_with(&prompt));
     Some(if same { source } else { "queued".to_owned() })
+}
+
+fn is_prompt_record(r: &Value) -> bool {
+    r.get("type").and_then(Value::as_str) == Some("user") && r.get("promptSource").is_some()
+}
+
+/// Whether the session's first records carry `promptSource`, i.e. Claude Code records it.
+fn records_prompt_source(path: &Path) -> bool {
+    read_head(path)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .any(|r| is_prompt_record(&r))
 }
 
 /// Whether the transcript's first records say the session is machine-driven.

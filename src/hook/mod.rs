@@ -41,10 +41,13 @@ use state::{Kind, Store};
 const CANDIDATES: u32 = 10;
 /// What reading the sources of merged candidates may take; a prompt must not wait on it.
 const LINEAGE_BUDGET: Duration = Duration::from_secs(3);
-/// Floors for prompts that carry little of their own meaning. In one week (2026-12) 27 of 109
-/// injections fired on messages queued while a turn was running ("go on", "do cleanup"), most
-/// of them noise; suggested replies taken as is ("go on") say nothing to search for.
-const QUEUED_MIN_SIMILARITY: f64 = 0.65;
+/// Floors for prompts that carry little of their own meaning. In the week to 2026-12-06, 27 of
+/// 109 injections fired on messages queued while a turn was running ("go on", "do cleanup"),
+/// most of them noise; suggested replies taken as is ("go on") say nothing to search for. In
+/// the week to 2026-12-12, when detection missed them, 13 of 23 queued injections were useful
+/// ("don't make real bids" brought the no-real-bids rule), so the queued floor is mild and
+/// short queued messages still meet the short-prompt floor.
+const QUEUED_MIN_SIMILARITY: f64 = 0.55;
 const SHORT_PROMPT_WORDS: usize = 6;
 const SHORT_MIN_SIMILARITY: f64 = 0.60;
 /// A memory injected in this project within the last day comes back only when it matches

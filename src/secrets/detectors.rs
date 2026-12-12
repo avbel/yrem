@@ -460,6 +460,11 @@ fn digit_or_mixed(v: &str) -> bool {
 }
 
 /// Whether `v` has the shape of a credential value (not a placeholder or a reference).
+/// A variable name ("Bearer refreshToken" in API notes), not a token: letters and `_` only.
+fn is_identifier(v: &str) -> bool {
+    v.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
 pub(super) fn is_credential_value(v: &str) -> bool {
     v.chars().count() >= 8
         && !v.chars().any(char::is_whitespace)
@@ -556,7 +561,8 @@ fn credential_fields(s: &str, toks: &[Tok], hits: &mut Vec<Hit>, claimed: &mut C
                 .trim_end_matches(TRAILING)
                 .eq_ignore_ascii_case("bearer")
         };
-        if toks.get(at).is_some_and(|t| bearer_value(t, off)) {
+        let after_bearer = toks.get(at).is_some_and(|t| bearer_value(t, off));
+        if after_bearer {
             (at, off, query) = (at + 1, 0, false);
         }
         let Some(t) = toks.get(at) else {
@@ -573,7 +579,7 @@ fn credential_fields(s: &str, toks: &[Tok], hits: &mut Vec<Hit>, claimed: &mut C
         if head.ends_with('<') || head.ends_with("{{") || claimed.overlaps(&range) {
             continue;
         }
-        if !is_credential_value(value) {
+        if !is_credential_value(value) || (after_bearer && is_identifier(value)) {
             continue;
         }
         hits.push(Hit {

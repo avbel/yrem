@@ -234,6 +234,12 @@ fn never_a_verb(name: &str) -> bool {
         || word.contains("код")
 }
 
+/// A key such as `minimum_version` or `api-version`: the number after it is a version
+/// ("still pins v23.1.8 (`minimum_version` 230108)").
+fn names_version(word: &str) -> bool {
+    ["_version", "-version"].iter().any(|s| word.ends_with(s))
+}
+
 fn word(text: &str) -> String {
     text.trim_matches(|c: char| !c.is_alphanumeric())
         .to_lowercase()
@@ -353,7 +359,7 @@ fn other_number(pieces: &[Piece], first: usize, last: usize) -> bool {
     let before = first
         .checked_sub(1)
         .map(|k| word(pieces[k].text))
-        .is_some_and(|w| NOT_A_PIN_AFTER.contains(&w.as_str()));
+        .is_some_and(|w| NOT_A_PIN_AFTER.contains(&w.as_str()) || names_version(&w));
     let unit = pieces
         .get(last + 1)
         .is_some_and(|p| UNITS.contains(&p.text.to_lowercase().as_str()));

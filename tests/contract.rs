@@ -76,7 +76,7 @@ async fn lifecycle() {
     let corrected = app
         .correct(CorrectArgs {
             rid: rid.clone(),
-            reason: "migrated".into(),
+            reason: Some("migrated".into()),
             new_text: Some(format!(
                 "The contract test service stores data in MySQL [{ns}]"
             )),
@@ -99,7 +99,7 @@ async fn lifecycle() {
         assert_eq!(new["domain"], "work");
     }
 
-    app.think(ThinkArgs {}).await.unwrap();
+    app.think(ThinkArgs::default()).await.unwrap();
     app.conflict_list(ConflictListArgs::default())
         .await
         .unwrap();
@@ -111,6 +111,7 @@ async fn lifecycle() {
     .unwrap();
     app.memory_current(MemoryCurrentArgs {
         namespace: ns.clone(),
+        query: None,
     })
     .await
     .unwrap();
@@ -294,6 +295,6 @@ async fn errors() {
     let mut config = Config::load(&Overrides::default()).unwrap();
     config.token = Some("ydb_invalid".into());
     let bad = App::new(Client::new(&config).unwrap());
-    let err = bad.think(ThinkArgs {}).await.unwrap_err();
+    let err = bad.think(ThinkArgs::default()).await.unwrap_err();
     assert!(matches!(err, Error::Auth { status: 401, .. }), "{err}");
 }

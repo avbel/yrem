@@ -1134,3 +1134,17 @@ fn a_digit_run_ends_at_the_last_digit_of_a_wrapped_group() {
     let s = "pin: 48 *2917*";
     assert_eq!(pin(s), Some(span(s, "48 *2917")));
 }
+
+#[test]
+fn notes_of_the_week_of_2026_12_12_are_not_secrets() {
+    for s in [
+        "access 1 h, refresh 30 days. GET /odin/refresh with Bearer refreshToken returns a new accessToken and",
+        "The repo still pins v23.1.8 (minimum_version 230108). rust-dashcore is at v0.46.1",
+    ] {
+        assert_eq!(kinds(s), Vec::<&str>::new(), "{s}");
+    }
+    assert_eq!(
+        kinds("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc123def456"),
+        ["credential_field"]
+    );
+}

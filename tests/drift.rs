@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use yrem::ops::*;
 
 /// Fields only on the CLI (`#[serde(skip)]`) and only in MCP (`#[arg(skip)]`).
-const CLI_ONLY: &[&str] = &["stdin"];
+const CLI_ONLY: &[&str] = &["stdin", "consolidate"];
 const MCP_ONLY: &[&str] = &["metadata", "memories", "metadata_merge", "full"];
 
 fn check<T: Args + JsonSchema + DeserializeOwned + std::fmt::Debug + 'static>(name: &'static str) {

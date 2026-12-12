@@ -304,17 +304,24 @@ pub struct CorrectArgs {
     #[arg(long_help = "Id of the memory to replace.")]
     pub rid: String,
     /// Why the fact changed.
-    #[arg(long)]
-    pub reason: String,
+    #[arg(
+        long_help = "Why the fact changed; stored as metadata.correct_reason (default: updated).",
+        long
+    )]
+    // Optional: 4 of 36 MCP corrections in the week of 2026-12-12 failed for leaving it out.
+    pub reason: Option<String>,
     #[arg(
         long_help = "Replacement text; omit to keep the old text and change only the other fields.",
         long,
         alias = "text"
     )]
-    // Agents pass `text`, the field name of `remember`: 3 of 12 corrections in one week failed
-    // on it.
-    #[serde(alias = "text")]
     pub new_text: Option<String>,
+    /// `text`, the field name of `remember`, which agents also pass here. A serde alias would
+    /// refuse a call that sends both names ("duplicate field"), so it is a field of its own.
+    #[arg(skip)]
+    #[schemars(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     #[arg(
         long_help = "New importance, 0.0 to 1.0; omit to keep the old value.",
         long
@@ -355,7 +362,16 @@ pub struct CorrectArgs {
 
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ThinkArgs {}
+pub struct ThinkArgs {
+    /// Also merge similar memories into one row.
+    #[arg(
+        long_help = "Also let the server merge similar memories (consolidation). Off by default: merges joined unrelated facts and revived corrected text. Not offered to agents over MCP.",
+        long
+    )]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub consolidate: bool,
+}
 
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -554,10 +570,16 @@ pub struct MemoryGetArgs {
 #[serde(deny_unknown_fields)]
 pub struct MemoryCurrentArgs {
     #[arg(
-        long_help = "Namespace to read (required); the server returns the newest active record in it.",
+        long_help = "Namespace to read (required). Without --query: the newest active record in it.",
         long
     )]
     pub namespace: String,
+    /// What the fact is about, e.g. "prod deploy".
+    #[arg(
+        long_help = "What the fact is about, e.g. \"prod deploy\": returns the newest active row on the topic of the best match.",
+        long
+    )]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]

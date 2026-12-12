@@ -18,7 +18,7 @@ pub use outbox::{Claim as OutboxClaim, Entry as OutboxEntry, Outbox};
 
 use crate::client::{
     AsOfRequest, CaptureRequest, ClaimRequest, ClaimsQuery, Client, ConflictsQuery, CorrectRequest,
-    DigestQuery, ForgetRequest, GapsQuery, MemoriesQuery, RecallRequest, RecallResponse,
+    DigestQuery, ForgetRequest, GapsQuery, MemoriesQuery, RecallHit, RecallRequest, RecallResponse,
     RelateRequest, RememberRequest, ResolveRequest, SessionEndRequest, SessionStartRequest,
     SurfaceRequest, TasksQuery, TemporalQuery, ThinkRequest, TriggersQuery,
 };
@@ -95,6 +95,11 @@ fn without_values(msg: &str) -> String {
     out
 }
 
+/// Recall candidates `memory_current --query` picks the current row from.
+const CURRENT_CANDIDATES: u32 = 10;
+/// `metadata.correct_reason` when the caller gives none.
+const DEFAULT_CORRECT_REASON: &str = "updated";
+
 /// Queued writes sent after one successful write; the rest wait for the next.
 const FLUSH_MAX: usize = 20;
 /// What sending queued writes may add to the answer of a write or to a session start.
@@ -118,6 +123,8 @@ pub struct App {
     pub harness: Option<String>,
     /// Namespace of writes that name none (`remember`, `session_capture`, `graph_relate`).
     pub default_namespace: Option<String>,
+    /// `(from, to)` pairs applied to every namespace a caller names.
+    pub namespace_aliases: Vec<(String, String)>,
 }
 
 impl App {
@@ -128,6 +135,7 @@ impl App {
             outbox: None,
             harness: None,
             default_namespace: None,
+            namespace_aliases: Vec::new(),
         }
     }
 
@@ -149,8 +157,30 @@ impl App {
         }
     }
 
+    #[must_use]
+    pub fn with_namespace_aliases(self, namespace_aliases: Vec<(String, String)>) -> Self {
+        Self {
+            namespace_aliases,
+            ..self
+        }
+    }
+
     fn namespace_or_default(&self, namespace: Option<String>) -> Option<String> {
-        namespace.or_else(|| self.default_namespace.clone())
+        self.alias(namespace)
+            .or_else(|| self.default_namespace.clone())
+    }
+
+    /// `namespace` under its alias (`YREM_HOOK_NAMESPACE_ALIASES`): agents name the directory
+    /// of a clone (`fluidd-app`) where the hooks would use the project (`fluidd`).
+    fn aliased(&self, namespace: String) -> String {
+        self.namespace_aliases
+            .iter()
+            .find(|(from, _)| *from == namespace)
+            .map_or(namespace, |(_, to)| to.clone())
+    }
+
+    fn alias(&self, namespace: Option<String>) -> Option<String> {
+        namespace.map(|n| self.aliased(n))
     }
 
     /// Runs an MCP tool by name with raw JSON arguments (`yrem call`).
@@ -237,7 +267,13 @@ impl App {
                 }
                 let mut reqs = memories
                     .into_iter()
-                    .map(|m| remember_request(m.or(&defaults), now, self.harness.as_deref()))
+                    .map(|m| {
+                        let m = MemoryInput {
+                            namespace: self.alias(m.namespace),
+                            ..m
+                        };
+                        remember_request(m.or(&defaults), now, self.harness.as_deref())
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 guard("remember", args.force, &json!({ "memories": &reqs }))?;
                 if self.outbox.is_some() {
@@ -314,7 +350,7 @@ impl App {
             query,
             top_k,
             memory_type: args.memory_type.map(|t| t.as_str().to_owned()),
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             domain: args.domain,
             source: None,
             include_superseded: None,
@@ -435,16 +471,16 @@ impl App {
     /// idempotent), so a replay never corrects twice.
     async fn correct_once(&self, args: CorrectArgs) -> Result<Value> {
         let rid = non_empty("rid", args.rid)?;
-        let reason = non_empty("reason", args.reason)?;
-        if let Some(t) = &args.new_text
-            && t.trim().is_empty()
-        {
-            return Err(Error::Invalid("`new_text` must not be empty".into()));
-        }
+        let reason = args
+            .reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| DEFAULT_CORRECT_REASON.to_owned());
+        let new_text = replacement_text(args.new_text, args.text)?;
         let req = CorrectRequest {
             rid: rid.clone(),
             reason: reason.clone(),
-            new_text: args.new_text,
+            new_text,
             new_importance: args
                 .new_importance
                 .map(|v| clamp("new_importance", v, 0.0, 1.0))
@@ -602,6 +638,7 @@ impl App {
 
     async fn correct_emulated(&self, req: CorrectRequest) -> Result<Value> {
         let old = self.client.memory_get(&req.rid).await?;
+        refuse_inactive(&req.rid, &old.extra)?;
         let mut metadata = view::without_consolidation(view::metadata_object(old.metadata));
         metadata.extend(req.metadata_merge.unwrap_or_default());
         metadata.insert("corrects".into(), req.rid.clone().into());
@@ -646,8 +683,14 @@ impl App {
         Ok(json!({ "old_rid": req.rid, "new_rid": new_rid, "emulated": true }))
     }
 
-    pub async fn think(&self, _args: ThinkArgs) -> Result<Value> {
-        Ok(shape(self.client.think(&ThinkRequest::default()).await?))
+    /// Conflict scan; consolidation only when asked for. The server's default merges, and its
+    /// merges joined unrelated curated facts and revived corrected text (audit 2026-12-12).
+    pub async fn think(&self, args: ThinkArgs) -> Result<Value> {
+        let req = ThinkRequest {
+            run_consolidation: Some(args.consolidate),
+            ..ThinkRequest::default()
+        };
+        Ok(shape(self.client.think(&req).await?))
     }
 
     pub async fn graph_relate(&self, args: GraphRelateArgs) -> Result<Value> {
@@ -675,7 +718,7 @@ impl App {
             status: args.status,
             conflict_type: None,
             entity: args.entity,
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             limit: args.limit,
         };
         Ok(shape(self.client.conflicts(&q).await?))
@@ -716,7 +759,7 @@ impl App {
 
     pub async fn session_digest(&self, args: SessionDigestArgs) -> Result<Value> {
         let q = DigestQuery {
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             include_gaps: args.include_gaps.then_some(true),
             ..DigestQuery::default()
         };
@@ -741,7 +784,7 @@ impl App {
 
     pub async fn session_start(&self, args: SessionStartArgs) -> Result<Value> {
         let req = SessionStartRequest {
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             client_id: args.client_id,
         };
         guard("session_start", args.force, &req)?;
@@ -766,8 +809,20 @@ impl App {
     }
 
     pub async fn memory_current(&self, args: MemoryCurrentArgs) -> Result<Value> {
-        let ns = non_empty("namespace", args.namespace)?;
-        Ok(shape(self.client.current(&ns).await?))
+        let ns = self.aliased(non_empty("namespace", args.namespace)?);
+        let Some(query) = args.query.filter(|q| !q.trim().is_empty()) else {
+            return Ok(shape(self.client.current(&ns).await?));
+        };
+        let req = RecallRequest {
+            query,
+            top_k: Some(CURRENT_CANDIDATES),
+            namespace: Some(ns),
+            skip_reinforce: Some(true),
+            expand_entities: Some(false),
+            ..RecallRequest::default()
+        };
+        let resp = self.client.recall(&req).await?;
+        Ok(json!({ "current": current_on_topic(resp.results) }))
     }
 
     pub async fn memory_list(&self, args: MemoryListArgs) -> Result<Value> {
@@ -778,7 +833,7 @@ impl App {
             ));
         }
         let q = MemoriesQuery {
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             domain: args.domain,
             memory_type: args.memory_type.map(|t| t.as_str().to_owned()),
             source: None,
@@ -793,7 +848,7 @@ impl App {
 
     pub async fn memory_gaps(&self, args: MemoryGapsArgs) -> Result<Value> {
         let q = GapsQuery {
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             min_count: None,
             limit: args.limit,
         };
@@ -806,13 +861,17 @@ impl App {
 
     pub async fn temporal_stale(&self, args: TemporalListArgs) -> Result<Value> {
         Ok(shape(
-            self.client.temporal_stale(&temporal_query(args)).await?,
+            self.client
+                .temporal_stale(&temporal_query(args, |n| self.alias(n)))
+                .await?,
         ))
     }
 
     pub async fn temporal_upcoming(&self, args: TemporalListArgs) -> Result<Value> {
         Ok(shape(
-            self.client.temporal_upcoming(&temporal_query(args)).await?,
+            self.client
+                .temporal_upcoming(&temporal_query(args, |n| self.alias(n)))
+                .await?,
         ))
     }
 
@@ -828,7 +887,7 @@ impl App {
             query,
             as_of: time::unix_secs(time::parse(&args.at, Utc::now())?),
             top_k: args.top_k,
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             memory_type: args.memory_type.map(|t| t.as_str().to_owned()),
         };
         Ok(shape(self.client.temporal_as_of(&req).await?))
@@ -889,7 +948,7 @@ impl App {
             src: non_empty("src", args.src)?,
             rel_type: non_empty("rel_type", args.rel_type)?,
             dst: non_empty("dst", args.dst)?,
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             polarity: args.polarity,
             modality: args.modality,
             valid_from,
@@ -908,7 +967,7 @@ impl App {
     pub async fn claim_list(&self, args: ClaimListArgs) -> Result<Value> {
         let q = ClaimsQuery {
             entity: non_empty("entity", args.entity)?,
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
         };
         Ok(shape(self.client.claims(&q).await?))
     }
@@ -922,14 +981,14 @@ impl App {
             query,
             top_k: args.top_k,
             domain: args.domain,
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
         };
         Ok(shape(self.client.procedures_surface(&req).await?))
     }
 
     pub async fn task_list(&self, args: TaskListArgs) -> Result<Value> {
         let q = TasksQuery {
-            namespace: args.namespace,
+            namespace: self.alias(args.namespace),
             status: args.status,
         };
         Ok(shape(self.client.tasks(&q).await?))
@@ -950,11 +1009,14 @@ fn decode_maintenance(mut digest: Value) -> Value {
     digest
 }
 
-fn temporal_query(args: TemporalListArgs) -> TemporalQuery {
+fn temporal_query(
+    args: TemporalListArgs,
+    alias: impl Fn(Option<String>) -> Option<String>,
+) -> TemporalQuery {
     TemporalQuery {
         days: args.days,
         limit: args.limit,
-        namespace: args.namespace,
+        namespace: alias(args.namespace),
     }
 }
 
@@ -1032,6 +1094,56 @@ fn read_stdin() -> Result<String> {
         .read_to_string(&mut s)
         .map_err(|e| Error::Invalid(format!("reading stdin: {e}")))?;
     Ok(s.trim_end().to_owned())
+}
+
+/// The replacement text of a `correct` that may name it `new_text`, `text` or both.
+fn replacement_text(new_text: Option<String>, text: Option<String>) -> Result<Option<String>> {
+    let text = match (new_text, text) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Error::Invalid(
+                "`new_text` and `text` differ: pass the replacement once, as `new_text`".into(),
+            ));
+        }
+        (a, b) => a.or(b),
+    };
+    if text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(Error::Invalid("`new_text` must not be empty".into()));
+    }
+    Ok(text)
+}
+
+/// A correction must replace the active row: correcting a row that was already corrected
+/// left two active successors of one fact (audit 2026-12-12).
+fn refuse_inactive(rid: &str, extra: &Map<String, Value>) -> Result<()> {
+    let status = extra
+        .get("consolidation_status")
+        .and_then(Value::as_str)
+        .unwrap_or("active");
+    if status == "active" {
+        return Ok(());
+    }
+    let next = match extra.get("consolidated_into").and_then(Value::as_str) {
+        Some(into) => format!("it was merged into {into}; correct that row"),
+        None => "recall the topic and correct the active row".to_owned(),
+    };
+    Err(Error::Invalid(format!(
+        "{rid} is {status}, not active: {next}"
+    )))
+}
+
+/// The newest hit on the best hit's topic (`topic::dated_topic`), or the best hit when it has
+/// no dated topic: unrelated hits never share a topic of `None`.
+fn current_on_topic(hits: Vec<RecallHit>) -> Option<RecallHit> {
+    let mut hits = hits.into_iter();
+    let best = hits.next()?;
+    let Some(topic) = crate::topic::dated_topic(&best.text) else {
+        return Some(best);
+    };
+    // Rids are UUIDv7: a later rid was written later.
+    Some(
+        hits.filter(|h| crate::topic::dated_topic(&h.text).as_deref() == Some(topic.as_str()))
+            .fold(best, |cur, h| if h.rid > cur.rid { h } else { cur }),
+    )
 }
 
 #[cfg(test)]
