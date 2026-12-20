@@ -659,7 +659,7 @@ fn read_head(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
+pub(super) fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(max_bytes);

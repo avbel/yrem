@@ -8,6 +8,7 @@ mod briefing;
 pub mod decisions;
 pub mod gate;
 pub mod lineage;
+pub mod nudge;
 pub mod project;
 pub mod query;
 pub mod render;
@@ -80,6 +81,9 @@ pub enum Event {
     PreCompact,
     /// Capture, close the tracked session and run `think`.
     SessionEnd,
+    /// Antigravity's turn end: capture as `pre-compact --detach` does, and send a turn that
+    /// changed files but stored nothing back once to store what it settled.
+    Stop,
 }
 
 /// Output format of the calling harness.
@@ -156,6 +160,12 @@ pub struct Input {
     /// before every call of the tool loop; only call 0 starts a turn.
     #[serde(rename = "invocationNum")]
     pub invocation_num: Option<u64>,
+    /// Why Antigravity's turn ended; `NO_TOOL_CALL` is a normal finish.
+    #[serde(rename = "terminationReason")]
+    pub termination_reason: Option<String>,
+    /// Set while the turn is doing work a `Stop` hook asked for, so it is not asked again.
+    #[serde(rename = "continuationActive")]
+    pub continuation_active: bool,
     /// User turns, for harnesses without a transcript file.
     pub turns: Vec<Turn>,
 }
@@ -193,6 +203,11 @@ impl Input {
 /// Runs one hook. Never fails: diagnostics go to stderr.
 pub async fn run(overrides: &Overrides, event: Event, harness: Harness, detach: bool) {
     let (input, raw) = Input::from_stdin();
+    if event == Event::Stop
+        && let Err(e) = spawn_detached(overrides, Event::PreCompact, harness, &raw)
+    {
+        eprintln!("yrem hook: cannot detach: {e}");
+    }
     if detach {
         if let Err(e) = spawn_detached(overrides, event, harness, &raw) {
             eprintln!("yrem hook: cannot detach: {e}");
@@ -285,7 +300,11 @@ impl Hook<'_> {
             Event::Prompt => "UserPromptSubmit",
             Event::PreCompact => "PreCompact",
             Event::SessionEnd => "SessionEnd",
+            Event::Stop => "Stop",
         };
+        if event == Event::Stop {
+            return render::stop_continue(text);
+        }
         match self.harness {
             Harness::Plain => text[..text.floor_char_boundary(self.harness.limit())].to_owned(),
             Harness::Claude | Harness::Codex => render::envelope(name, text, self.harness.limit()),
@@ -319,6 +338,7 @@ impl Hook<'_> {
                 Ok(None)
             }
             Event::SessionEnd => self.session_end().await.map(|()| None),
+            Event::Stop => Ok(self.nudge()),
         }
     }
 
@@ -487,6 +507,26 @@ impl Hook<'_> {
             .as_deref()
             .is_some_and(|p| self.store.cooling(p, rid(hit)))
             && gate::similarity(hit).is_none_or(|s| s < COOLDOWN_BYPASS_SIMILARITY)
+    }
+
+    /// The reminder for a finished Antigravity turn that changed files and stored nothing.
+    fn nudge(&self) -> Option<String> {
+        if self.harness != Harness::Antigravity
+            || !self.settings.nudge
+            || self.headless
+            || self.input.continuation_active
+            || self.input.termination_reason.as_deref() != Some("NO_TOOL_CALL")
+        {
+            return None;
+        }
+        let path = self
+            .input
+            .transcript_path
+            .as_deref()
+            .filter(|p| !p.is_empty())?;
+        nudge::read_turn(Path::new(path))
+            .needs_nudge()
+            .then(|| nudge::reason(self.project.as_deref()))
     }
 
     async fn session_end(&self) -> anyhow::Result<()> {

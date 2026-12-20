@@ -63,7 +63,7 @@ fn antigravity_hooks_only_call_yrem_hook_and_always_answer_json() {
         [
             ("PreInvocation", "prompt"),
             ("SessionStart", "session-start"),
-            ("Stop", "pre-compact"),
+            ("Stop", "stop"),
         ]
     );
 }

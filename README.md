@@ -83,12 +83,14 @@ Keeping credentials in the config file means agent configs never contain the tok
 
 ### 1. Antigravity — plugin + MCP
 
-The [Antigravity plugin](plugins/README.md) (CLI, App and IDE; verified on `agy` 1.5.16) runs `yrem hook` on `SessionStart` (briefing), `PreInvocation` (recall, on the first model call of each user turn only) and `Stop` (capture, detached). From a clone of this repo:
+The [Antigravity plugin](plugins/README.md) (CLI, App and IDE; verified on `agy` 1.5.16) runs `yrem hook` on `SessionStart` (briefing), `PreInvocation` (recall, on the first model call of each user turn only) and `Stop` (capture, detached, and the memory check below). From a clone of this repo:
 
 ```bash
 agy plugin install ./plugins/antigravity
 agy mcp add yrem yrem mcp
 ```
+
+At the end of a turn that changed files (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `exit_plan_mode`) and called neither `remember` nor `correct` on the yrem MCP server, the `Stop` hook answers `{"decision":"continue"}` once: the model gets a system message asking it to store what the turn settled, or nothing, and to end the turn. The Gemini models agy runs ignored a standing `GEMINI.md` rule to store decisions (0 writes in 12 conversations in one week); the check costs one more model call on such turns, and the model usually adds one line saying whether it stored anything. `YREM_HOOK_NUDGE=0` turns it off.
 
 Antigravity has no session-end or pre-compact event, so the plugin never opens a tracked server session and never runs `think`; run `yrem think` yourself now and then, or let another harness do it. Headless runs and unattended turns deny MCP tools that `~/.gemini/antigravity-cli/settings.json` does not allow: see the [recommended allow-list and how to upgrade the plugin](plugins/README.md#antigravity-permissions-and-upgrades). See the [host caveats](plugins/README.md#host-caveats).
 
@@ -391,7 +393,7 @@ Detectors (hand-written, no regex):
 
 ## Agent hooks
 
-Needs yrem 0.2.1 or newer (the outbox, project-only briefings and request filtering need 0.4.0, `--harness antigravity` needs 0.5.0, prompt-source floors, stale-state handling and capture by session-start project need 0.8.0). `yrem hook <event> --harness claude|codex|plain|antigravity` is what the [plugins](plugins/README.md) for Claude Code, Codex, OpenCode, pi and Antigravity call. It reads the harness's event JSON on stdin (`session_id`, `cwd`, `prompt`, `source`, `transcript_path`, or `turns` for harnesses without a transcript file) and prints the context to inject: hook JSON for `claude` (the whole JSON cut to 10,000 bytes) and `codex` (8,000), plain text for `plain` (10,000 bytes), and for `antigravity` one injected system message (`{"injectSteps":[{"systemMessage":{"systemMessage":…}}]}`, 10,000 bytes) or `{}` when there is nothing to inject, since Antigravity reads every hook's stdout as JSON. With `antigravity` it also reads `conversationId`, `lastUserInput`, `transcriptPath`, `workspacePaths` (the first one names the project; the hook's own `cwd` is the plugin directory) and `invocationNum` (`prompt` does nothing when it is above 0). It never fails a session: errors go to stderr and the exit code is 0.
+Needs yrem 0.2.1 or newer (the outbox, project-only briefings and request filtering need 0.4.0, `--harness antigravity` needs 0.5.0, prompt-source floors, stale-state handling and capture by session-start project need 0.8.0, the Antigravity `stop` event needs 0.11.0). `yrem hook <event> --harness claude|codex|plain|antigravity` is what the [plugins](plugins/README.md) for Claude Code, Codex, OpenCode, pi and Antigravity call. It reads the harness's event JSON on stdin (`session_id`, `cwd`, `prompt`, `source`, `transcript_path`, or `turns` for harnesses without a transcript file) and prints the context to inject: hook JSON for `claude` (the whole JSON cut to 10,000 bytes) and `codex` (8,000), plain text for `plain` (10,000 bytes), and for `antigravity` one injected system message (`{"injectSteps":[{"systemMessage":{"systemMessage":…}}]}`, 10,000 bytes) or `{}` when there is nothing to inject, since Antigravity reads every hook's stdout as JSON. With `antigravity` it also reads `conversationId`, `lastUserInput`, `transcriptPath`, `workspacePaths` (the first one names the project; the hook's own `cwd` is the plugin directory) and `invocationNum` (`prompt` does nothing when it is above 0). It never fails a session: errors go to stderr and the exit code is 0.
 
 | Event | What it does |
 |---|---|
@@ -464,6 +466,7 @@ The numbers come from replaying real prompts against a real store (see `src/hook
 | `YREM_HOOK_THINK` | `1` | Run `think` at session end. |
 | `YREM_HOOK_CONSOLIDATE` | `0` | Let that `think` merge memories (see above). |
 | `YREM_HOOK_TRACK_SESSION` | `1` | Open and close a tracked server session. |
+| `YREM_HOOK_NUDGE` | `1` | Antigravity: send a turn that changed files and stored nothing back once to store what it settled. |
 | `YREM_HOOK_STATE_DIR` | `$XDG_CACHE_HOME/yrem/hooks` (`~/.cache/yrem/hooks`) | Per-session state, the cooldown marks (`.cooldown/`) and the daily maintenance claim (`.maintenance`); files untouched for 7 days are deleted. |
 
 A server that does not answer is skipped for 60 seconds, so a dead server costs one failed request per minute rather than a delay on every prompt. A server that answers busy (429 or 503 with `retry_after_ms`, a concurrency cap) is up: that hook gives up, the others carry on.

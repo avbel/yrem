@@ -17,7 +17,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "yrem hook pre-compact --harness antigravity --detach || echo '{}'",
+        "command": "yrem hook stop --harness antigravity || echo '{}'",
         "timeout": 5
       }
     ]

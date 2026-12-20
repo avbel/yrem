@@ -37,6 +37,12 @@ pub fn inject_steps(context: &str, limit: usize) -> String {
     })
 }
 
+/// Antigravity's `Stop` reply that sends the model back with `reason` as a system message.
+#[must_use]
+pub fn stop_continue(reason: &str) -> String {
+    json!({"decision": "continue", "reason": reason}).to_string()
+}
+
 /// `wrap(context)`, with `context` cut so the result stays within `limit` bytes.
 fn fit(context: &str, limit: usize, wrap: impl Fn(&str) -> String) -> String {
     let out = wrap(context);

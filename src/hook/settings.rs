@@ -56,6 +56,9 @@ pub struct Settings {
     /// were made only of captured prompts; one buried a curated fact).
     pub consolidate: bool,
     pub track_session: bool,
+    /// Send an Antigravity turn that changed files and stored nothing back once, to store
+    /// what it settled.
+    pub nudge: bool,
 }
 
 impl Settings {
@@ -121,6 +124,7 @@ impl Settings {
             think: flag("THINK", true),
             consolidate: flag("CONSOLIDATE", false),
             track_session: flag("TRACK_SESSION", true),
+            nudge: flag("NUDGE", true),
         }
     }
 }

@@ -280,3 +280,158 @@ fn a_repeated_prompt_without_an_invocation_number_is_recalled_once() {
     );
     srv.assert_done();
 }
+
+fn step(kind: &str, source: &str, calls: &Value) -> Value {
+    json!({"type": kind, "source": source, "status": "DONE", "tool_calls": calls})
+}
+
+fn user(text: &str) -> Value {
+    json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")})
+}
+
+fn call(name: &str, args: &Value) -> Value {
+    json!({"name": name, "args": args})
+}
+
+fn yrem_call(tool: &str) -> Value {
+    call(
+        "call_mcp_tool",
+        &json!({"ServerName": "yrem", "ToolName": tool, "Arguments": {"text": "x"}}),
+    )
+}
+
+/// Writes `records` as an Antigravity transcript and returns the `Stop` event for it.
+fn stop_event(env: &Env, name: &str, records: &[Value], extra: &Value) -> Value {
+    let path = env.dir.join(format!("{name}.jsonl"));
+    std::fs::create_dir_all(&env.dir).unwrap();
+    let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let mut fields = json!({
+        "transcriptPath": path, "terminationReason": "NO_TOOL_CALL",
+        "continuationActive": false, "executionNum": 0, "fullyIdle": true,
+    });
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    event(name, &env.repo("vaultkeeper"), &fields)
+}
+
+fn edited_turn() -> Vec<Value> {
+    vec![
+        user("add a Settings switch for Zen"),
+        step(
+            "PLANNER_RESPONSE",
+            "MODEL",
+            &json!([call("read_file", &json!({"Path": "a.rs"}))]),
+        ),
+        step(
+            "PLANNER_RESPONSE",
+            "MODEL",
+            &json!([call("edit_file", &json!({"Path": "a.rs"}))]),
+        ),
+        step("PLANNER_RESPONSE", "MODEL", &json!([])),
+    ]
+}
+
+// No server answers: the check reads only the transcript.
+const NO_SERVER: &str = "http://127.0.0.1:1";
+
+#[test]
+fn stop_sends_a_turn_that_changed_files_and_stored_nothing_back_once() {
+    let env = Env::new(NO_SERVER, "stop-nudge");
+    let out = env.hook(
+        &["stop"],
+        &stop_event(&env, "conv-n1", &edited_turn(), &json!({})),
+    );
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(v["decision"], "continue", "{out}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("`remember`") && reason.contains("namespace `vaultkeeper`"),
+        "{reason}"
+    );
+    let again = stop_event(
+        &env,
+        "conv-n1",
+        &edited_turn(),
+        &json!({"continuationActive": true}),
+    );
+    assert_eq!(
+        env.hook(&["stop"], &again),
+        "{}",
+        "never asks twice in a turn"
+    );
+}
+
+#[test]
+fn stop_lets_the_turn_end_when_it_stored_read_only_or_did_not_finish() {
+    let env = Env::new(NO_SERVER, "stop-quiet");
+    let mut stored = edited_turn();
+    stored.push(step(
+        "PLANNER_RESPONSE",
+        "MODEL",
+        &json!([yrem_call("correct")]),
+    ));
+    let mut earlier = edited_turn();
+    earlier.push(user("what does this do?"));
+    earlier.push(step(
+        "PLANNER_RESPONSE",
+        "MODEL",
+        &json!([call("read_file", &json!({}))]),
+    ));
+    let mut recalled = edited_turn();
+    recalled.push(step(
+        "PLANNER_RESPONSE",
+        "MODEL",
+        &json!([yrem_call("recall")]),
+    ));
+    for (name, records, extra) in [
+        ("stored", stored, json!({})),
+        ("read-only", earlier, json!({})),
+        (
+            "canceled",
+            edited_turn(),
+            json!({"terminationReason": "USER_CANCELED"}),
+        ),
+    ] {
+        assert_eq!(
+            env.hook(&["stop"], &stop_event(&env, name, &records, &extra)),
+            "{}",
+            "{name}"
+        );
+    }
+    let ev = stop_event(&env, "recall-only", &recalled, &json!({}));
+    assert!(
+        env.hook(&["stop"], &ev).contains("continue"),
+        "recall is not a write"
+    );
+    let off = Env::new(NO_SERVER, "stop-off").set("YREM_HOOK_NUDGE", "0");
+    assert_eq!(
+        off.hook(
+            &["stop"],
+            &stop_event(&off, "off", &edited_turn(), &json!({}))
+        ),
+        "{}"
+    );
+}
+
+#[test]
+fn turn_activity_counts_only_the_last_user_turn() {
+    use yrem::hook::nudge::{TurnActivity, turn_activity};
+    let mut records = edited_turn();
+    assert_eq!(
+        turn_activity(&records),
+        TurnActivity {
+            changed: true,
+            stored: false
+        }
+    );
+    records.push(json!({"type": "USER_INPUT", "source": "SYSTEM", "content": "hook text"}));
+    assert!(
+        turn_activity(&records).changed,
+        "a system input does not start a turn"
+    );
+    records.push(user("next"));
+    assert_eq!(turn_activity(&records), TurnActivity::default());
+}
