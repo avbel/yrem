@@ -147,7 +147,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Delete a memory by rid. Text stays on the server; cascade also forgets merge sources.",
+      "description": "Delete a memory by rid, for good. A merge needs cascade: its sources go too.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

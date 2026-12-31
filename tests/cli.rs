@@ -273,10 +273,13 @@ fn recall_empty_query_is_usage_error() {
 
 #[test]
 fn forget() {
-    let srv = FakeServer::start(vec![Step::post("/v1/forget").fixture("forget")]);
+    let srv = FakeServer::start(vec![
+        Step::get("/v1/memory/rid-1").json(json!({"rid": "rid-1", "text": "t"})),
+        Step::post("/v1/forget").fixture("forget"),
+    ]);
     let v = step_ok(&srv, &["forget", "rid-1", "--reason", "dup"]);
     assert_eq!(v["found"], true);
-    let b = &srv.requests()[0].body;
+    let b = &srv.requests()[1].body;
     assert_eq!(b["rid"], "rid-1");
     assert_eq!(b["reason"], "dup");
 }

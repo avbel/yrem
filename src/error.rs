@@ -44,11 +44,14 @@ pub enum Error {
     },
     /// Emulated `correct` wrote the replacement but could not forget the old record.
     #[error(
-        "correct wrote new memory {new_rid} but failed to forget {old_rid} ({source}); retry forget(\"{old_rid}\")"
+        "correct wrote new memory {new_rid} but failed to forget {old_rid} ({source}); retry forget(\"{old_rid}\"{})",
+        if *.cascade { ", cascade=true" } else { "" }
     )]
     PartialCorrect {
         old_rid: String,
         new_rid: String,
+        /// The correction was asked to cascade, so the retry has to as well.
+        cascade: bool,
         source: Box<Error>,
     },
 }

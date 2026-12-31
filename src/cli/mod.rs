@@ -65,6 +65,7 @@ EXIT CODES
   4  operation not supported by this server (HTTP 501)
   5  server unavailable or timed out
   6  correct wrote the new memory but could not forget the old one; retry `yrem forget <old_rid>`
+     (with --cascade if the correct had it)
   7  refused: the data looks like a secret. Redact it and retry, or pass --force if it is \
 not a secret
   8  remember or correct queued: the server is unavailable, the write is kept in the local \
@@ -178,10 +179,10 @@ Examples:
     Recall(RecallArgs),
     /// Delete a memory by rid.
     #[command(
-        long_about = "Delete a memory by rid.\n\nThe server tombstones it: the memory disappears from \
-        recall and memory list, but its text stays in the server's store, index and replication \
-        log. Forgetting is not a way to remove a leaked secret from the server. A server merge \
-        also keeps the memories it was merged from; --cascade forgets those too.\n\n\
+        long_about = "Delete a memory by rid.\n\nThis cannot be undone: yantrikdb-server 0.25 and newer \
+        erases the text for good. Backups keep it, and older servers only hide it, so a leaked \
+        secret still has to be rotated. A server merge is refused without --cascade, because its \
+        sources go with it.\n\n\
 Examples:\n  yrem forget 01a18d82-690f-7a90-b75b-2331ceea45eb --reason \"duplicate\"\n  yrem forget \
 01a18d82-690f-7a90-b75b-2331ceea45eb --cascade"
     )]
@@ -191,8 +192,10 @@ Examples:\n  yrem forget 01a18d82-690f-7a90-b75b-2331ceea45eb --reason \"duplica
         long_about = "Replace a stored fact that changed.\n\nTries POST /v1/correct; when \
         the server answers 501 it is emulated as get -> remember -> forget. The new record \
         links the old rid in its metadata and keeps the old created_at. Exit code 6 means the \
-        new record was written but the old one was not forgotten: retry `yrem forget <old_rid>`. \
-        The old text stays on the server (see `yrem forget --help`).\n\n\
+        new record was written but the old one was not forgotten: retry `yrem forget <old_rid>`, with \
+        --cascade if the correct had it. \
+        The old text is forgotten (see `yrem forget --help`), so an emulated correction of a \
+        server merge is refused without --cascade.\n\n\
 Examples:\n  yrem correct 01a18d82-690f-7a90-b75b-2331ceea45eb --reason \"migrated\" \
 --new-text \"The service stores data in MySQL\"\n  yrem call correct '{\"rid\":\"...\",\"reason\":\"owner changed\",\
 \"metadata_merge\":{\"team\":\"billing\"}}'\n\n\

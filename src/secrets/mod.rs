@@ -139,7 +139,7 @@ pub fn refusal(op: &str, findings: &[Finding]) -> String {
     format!(
         "{op} refused: possible secret(s), nothing stored. {}. Redact them (e.g. \"<redacted>\") \
          and retry; if this is not secret data, retry with force=true (CLI: --force). Forgetting \
-         does not erase: forgotten text stays on the server.",
+         cannot remove it everywhere: backups, session summaries, entity names and older servers keep it.",
         parts.join("; ")
     )
 }

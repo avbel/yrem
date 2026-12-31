@@ -214,7 +214,29 @@ impl Outbox {
         }
     }
 
-    /// Deletes a sent or refused entry.
+    /// Moves a refused entry to `rejected/`, where nothing sends it again: its text may exist
+    /// nowhere else, since the writer was told the write is queued.
+    ///
+    /// # Errors
+    /// The directory cannot be made or the entry cannot be moved; it is queued again.
+    pub fn reject(&self, claim: Claim) -> io::Result<PathBuf> {
+        let dir = self.rejected_dir();
+        let kept = dir.join(claim.original.file_name().unwrap_or_default());
+        match create_private_dir(&dir).and_then(|()| fs::rename(&claim.path, &kept)) {
+            Ok(()) => Ok(kept),
+            Err(e) => {
+                Self::release(claim);
+                Err(e)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn rejected_dir(&self) -> PathBuf {
+        self.dir.join("rejected")
+    }
+
+    /// Deletes a sent entry.
     pub fn finish(claim: Claim) {
         let Claim { path, .. } = claim;
         if let Some(e) = removal_failure(&path) {

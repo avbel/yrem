@@ -97,6 +97,12 @@ async fn lifecycle() {
         assert_eq!(new["metadata"]["suite"], "contract");
         assert_eq!(new["namespace"], ns.as_str());
         assert_eq!(new["domain"], "work");
+        let old = app
+            .memory_get(MemoryGetArgs { rid: rid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(old["consolidation_status"], "tombstoned", "{old}");
+        assert_eq!(old["text"].as_str().unwrap_or(""), "", "erased: {old}");
     }
 
     app.think(ThinkArgs::default()).await.unwrap();

@@ -351,6 +351,7 @@ fn exit_codes_and_retryable() {
         Error::Transport(e)
     }
     let partial = |inner: Error| Error::PartialCorrect {
+        cascade: false,
         old_rid: "o".into(),
         new_rid: "n".into(),
         source: Box::new(inner),

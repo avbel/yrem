@@ -132,8 +132,10 @@ async fn every_tool_success_and_error() {
         (
             "forget",
             json!({"rid": "r1"}),
-            vec![Step::post("/v1/forget").json(json!({"rid": "r1", "found": true}))],
-            vec![Step::post("/v1/forget").status(401).json(json!({"error": "bad token"}))],
+            vec![Step::get("/v1/memory/r1").json(json!({"rid": "r1", "text": "t"})),
+                 Step::post("/v1/forget").json(json!({"rid": "r1", "found": true}))],
+            vec![Step::get("/v1/memory/r1").json(json!({"rid": "r1", "text": "t"})),
+                 Step::post("/v1/forget").status(401).json(json!({"error": "bad token"}))],
         ),
         (
             "correct",

@@ -276,15 +276,16 @@ pub struct RecallArgs {
 #[derive(Debug, Clone, Default, Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ForgetArgs {
-    #[arg(
-        long_help = "Id of the memory to delete (tombstone), as returned by remember or recall."
-    )]
+    #[arg(long_help = "Id of the memory to delete, as returned by remember or recall.")]
     pub rid: String,
-    #[arg(long_help = "Why it is forgotten; stored on the tombstone.", long)]
+    #[arg(
+        long_help = "Why it is forgotten; stored on the tombstone and kept after the text is erased.",
+        long
+    )]
     pub reason: Option<String>,
     /// Also forget merge sources.
     #[arg(
-        long_help = "When the memory is a server merge (metadata.consolidated_from), also forget the memories it was merged from, however deep. Without it the hidden sources keep their text.",
+        long_help = "When the memory is a server merge (metadata.consolidated_from), also forget the memories it was merged from, however deep. Without it a merge is refused.",
         long
     )]
     #[serde(default)]
@@ -346,7 +347,7 @@ pub struct CorrectArgs {
     pub sensitive: bool,
     /// Also forget merge sources.
     #[arg(
-        long_help = "When the old memory is a server merge (metadata.consolidated_from), also forget the memories it was merged from, however deep, once the correction is written.",
+        long_help = "When the old memory is a server merge (metadata.consolidated_from), also forget the memories it was merged from, however deep, once the correction is written. Without it correcting a merge is refused, unless the server corrects natively.",
         long
     )]
     #[serde(default)]

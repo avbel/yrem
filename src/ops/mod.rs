@@ -109,8 +109,8 @@ pub const FLUSH_BUDGET: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flushed {
     pub sent: usize,
-    /// Refused by the server for good and deleted.
-    pub dropped: usize,
+    /// Refused for good and moved to [`Outbox::rejected_dir`].
+    pub rejected: usize,
 }
 
 /// Shared application state: one HTTP client, cloned cheaply per call.
@@ -451,6 +451,7 @@ impl App {
         if args.cascade {
             return self.forget_cascade(req).await;
         }
+        self.refuse_merge("forget", &req.rid).await?;
         Ok(shape(self.client.forget(&req).await?))
     }
 
@@ -508,7 +509,7 @@ impl App {
                 }
                 v
             }
-            Err(Error::Unsupported { .. }) => self.correct_emulated(req).await?,
+            Err(Error::Unsupported { .. }) => self.correct_emulated(req, args.cascade).await?,
             Err(e) => return Err(e),
         };
         if args.cascade {
@@ -582,8 +583,11 @@ impl App {
             if done.sent > 0 {
                 o.insert("outbox_sent".into(), done.sent.into());
             }
-            if done.dropped > 0 {
-                o.insert("outbox_dropped".into(), done.dropped.into());
+            if let Some(outbox) = self.outbox.as_ref().filter(|_| done.rejected > 0) {
+                o.insert(
+                    "outbox_rejected".into(),
+                    json!({ "count": done.rejected, "dir": outbox.rejected_dir() }),
+                );
             }
         }
         out
@@ -593,7 +597,7 @@ impl App {
     /// claimed first, so concurrent flushes split the work. It stops at the first write the
     /// server cannot take yet (unavailable, a token it rejects, an answer that is not its
     /// JSON) and keeps it; a write the server refuses for good (a rid already corrected, an
-    /// invalid request) is deleted with a note on stderr.
+    /// invalid request) is set aside with a note on stderr.
     pub async fn flush_outbox(&self, budget: Duration) -> Flushed {
         let mut done = Flushed::default();
         let Some(outbox) = &self.outbox else {
@@ -612,11 +616,19 @@ impl App {
                     Outbox::finish(claim);
                     done.sent += 1;
                 }
-                Ok(Err(e)) if !worth_keeping(&e) => {
-                    eprintln!("yrem: dropped a queued write the server refused: {e}");
-                    Outbox::finish(claim);
-                    done.dropped += 1;
-                }
+                Ok(Err(e)) if !worth_keeping(&e) => match outbox.reject(claim) {
+                    Ok(kept) => {
+                        eprintln!(
+                            "yrem: a queued write was refused and is kept in {}: {e}",
+                            kept.display()
+                        );
+                        done.rejected += 1;
+                    }
+                    Err(io) => eprintln!(
+                        "yrem: a queued write was refused ({e}) and cannot be moved out of \
+                             the outbox: {io}"
+                    ),
+                },
                 Ok(Err(_)) | Err(_) => {
                     Outbox::release(claim);
                     break;
@@ -632,13 +644,17 @@ impl App {
         match entry {
             OutboxEntry::Remember { request } => self.client.remember(&request).await.map(drop),
             OutboxEntry::Correct { args } => self.correct_once(args).await.map(drop),
-            OutboxEntry::Forget { args } => self.forget(args).await.map(drop),
+            // A source of a cascade that was already accepted, so a merge is not refused here.
+            OutboxEntry::Forget { args } => self.forget_sources(&[args.rid], args.reason).await,
         }
     }
 
-    async fn correct_emulated(&self, req: CorrectRequest) -> Result<Value> {
+    async fn correct_emulated(&self, req: CorrectRequest, cascade: bool) -> Result<Value> {
         let old = self.client.memory_get(&req.rid).await?;
         refuse_inactive(&req.rid, &old.extra)?;
+        if !cascade {
+            cascade::refuse_merged("correct", &req.rid, old.metadata.clone())?;
+        }
         let mut metadata = view::without_consolidation(view::metadata_object(old.metadata));
         metadata.extend(req.metadata_merge.unwrap_or_default());
         metadata.insert("corrects".into(), req.rid.clone().into());
@@ -677,6 +693,7 @@ impl App {
             return Err(Error::PartialCorrect {
                 old_rid: req.rid,
                 new_rid,
+                cascade,
                 source: Box::new(e),
             });
         }

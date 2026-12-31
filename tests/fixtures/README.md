@@ -44,6 +44,7 @@ Fixtures: recall.json, recall_minimal.json, recall_filtered.json, recall_empty.j
 ## POST /v1/forget -> 200
 Request: `rid` string REQUIRED (400 `missing 'rid'`); optional `namespace` string, `reason` string.
 Response: `{"rid","found":true,"log_index":int}`. `found` is ALWAYS true even for a nonexistent rid (forget_unknown.json; no 404). Tombstoned memories remain readable via GET /v1/memory/{rid} with `consolidation_status:"tombstoned"` (tombstone_reason came back null) and are excluded from recall.
+Since server 0.25 (engine 0.31): `found` is false when there was nothing to forget, and a forgotten memory is still readable but its `text` is empty and its `metadata` is `{}`; the memories behind a merge are erased with it. The fixtures below predate that.
 Fixtures: forget.json, forget_unknown.json, forget_missing_rid.json, memory_get_after_forget.json
 
 ## POST /v1/correct -> 501 (always)

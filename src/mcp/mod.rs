@@ -123,7 +123,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Delete a memory by rid. Text stays on the server; cascade also forgets merge sources.",
+        description = "Delete a memory by rid, for good. A merge needs cascade: its sources go too.",
         input_schema = compact_schema::<ForgetArgs>(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]

@@ -363,8 +363,8 @@ fn soft_refusal_text() {
         msg,
         "remember refused: possible secret(s), nothing stored. openai_anthropic_key at \
          /text[41..93]. Redact them (e.g. \"<redacted>\") and retry; if this is not secret \
-         data, retry with force=true (CLI: --force). Forgetting does not erase: forgotten text \
-         stays on the server."
+         data, retry with force=true (CLI: --force). Forgetting cannot remove it \
+         everywhere: backups, session summaries, entity names and older servers keep it."
     );
 }
 

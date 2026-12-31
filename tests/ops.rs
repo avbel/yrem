@@ -494,6 +494,7 @@ async fn recall_order_variants() {
 #[tokio::test(flavor = "current_thread")]
 async fn forget_fixture() {
     let srv = FakeServer::start(vec![
+        memory("r1", json!({})),
         Step::post("/v1/forget")
             .body(|b| b["rid"] == "r1" && b["reason"] == "dup")
             .fixture("forget"),
@@ -1041,7 +1042,11 @@ async fn call_every_tool_by_name() {
     for t in TOOLS {
         assert!(cases.iter().any(|(n, ..)| *n == t), "no case for {t}");
     }
-    let srv = FakeServer::start(cases.iter().map(|(.., st)| st.clone()).collect());
+    let steps = cases.iter().flat_map(|(name, _, step)| {
+        let lookup = (*name == "forget").then(|| memory("r", json!({})));
+        lookup.into_iter().chain([step.clone()])
+    });
+    let srv = FakeServer::start(steps.collect());
     let a = app(&srv);
     for (name, args, _) in cases {
         let r = a.call(name, args).await;
@@ -1695,8 +1700,10 @@ async fn correct_emulated_forget_failure_is_partial() {
         Error::PartialCorrect {
             old_rid,
             new_rid,
+            cascade,
             source,
         } => {
+            assert!(!cascade);
             assert_eq!(old_rid, OLD_RID);
             assert_eq!(new_rid, NEW_RID);
             assert!(matches!(**source, Error::Http { status: 500, .. }));
@@ -2456,6 +2463,7 @@ async fn force_lets_guarded_ops_through() {
         Step::post("/v1/correct").json(json!({"rid": NEW_RID})),
         Step::post("/v1/session/end").json(json!({})),
         Step::post("/v1/relate").json(json!({})),
+        memory("r1", json!({})),
         Step::post("/v1/forget").json(json!({})),
     ]);
     let a = app(&srv);
@@ -3216,17 +3224,92 @@ async fn forget_cascade_of_a_plain_memory_forgets_only_it() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn forget_without_cascade_reads_nothing() {
-    let srv = FakeServer::start(vec![forget_step()]);
-    let out = app(&srv)
+async fn forget_without_cascade_forgets_a_plain_or_unknown_memory() {
+    let srv = FakeServer::start(vec![
+        memory("m", json!({"kind": "fact"})),
+        forget_step(),
+        Step::get("/v1/memory/gone")
+            .status(404)
+            .json(json!({"error": {"code": "memory_not_found", "message": "gone"}})),
+        Step::post("/v1/forget").json(json!({"found": false})),
+    ]);
+    let a = app(&srv);
+    let forget = async |rid: &str| {
+        a.forget(ForgetArgs {
+            rid: s(rid),
+            ..ForgetArgs::default()
+        })
+        .await
+        .unwrap()
+    };
+    let out = forget("m").await;
+    assert!(out.get("cascaded").is_none());
+    assert_eq!(forget("gone").await["found"], false);
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forget_without_cascade_refuses_a_merge() {
+    let srv = FakeServer::start(vec![memory("m", json!({"consolidated_from": ["a", "b"]}))]);
+    let err = app(&srv)
         .forget(ForgetArgs {
             rid: s("m"),
             ..ForgetArgs::default()
         })
         .await
+        .unwrap_err();
+    assert_invalid(&err, "a, b");
+    assert_invalid(&err, "--cascade");
+    assert_eq!(err.exit_code(), 2);
+    assert!(forgets(&srv).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forget_stops_when_it_cannot_tell_whether_the_memory_is_a_merge() {
+    let srv = FakeServer::start(vec![Step::get("/v1/memory/m").status(500).raw("boom")]);
+    let err = app(&srv)
+        .forget(ForgetArgs {
+            rid: s("m"),
+            ..ForgetArgs::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Http { status: 500, .. }), "{err:?}");
+    assert!(forgets(&srv).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn emulated_correct_without_cascade_refuses_a_merge() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct").fixture("correct"),
+        memory(OLD_RID, json!({"consolidated_from": ["a", "b"]})),
+    ]);
+    let err = app(&srv).correct(correct_args()).await.unwrap_err();
+    assert_invalid(&err, "a, b");
+    assert_invalid(&err, "--cascade");
+    assert_eq!(srv.calls().len(), 2, "nothing is written");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_cascade_forget_is_sent_without_reading_the_source() {
+    let srv = FakeServer::start(vec![forget_step()]);
+    let queue = outbox("cascade-replay");
+    queue
+        .push_all(&[OutboxEntry::Forget {
+            args: ForgetArgs {
+                rid: s("a"),
+                reason: Some(s("redacted")),
+                ..ForgetArgs::default()
+            },
+        }])
         .unwrap();
-    assert!(out.get("cascaded").is_none());
-    assert_eq!(srv.calls(), ["POST /v1/forget"]);
+    let done = app(&srv)
+        .with_outbox(Some(queue.clone()))
+        .flush_outbox(FLUSH_BUDGET)
+        .await;
+    assert_eq!((done.sent, queue.len()), (1, 0));
+    assert_eq!(srv.requests()[0].body["reason"], "redacted");
+    srv.assert_done();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3516,8 +3599,7 @@ async fn correct_cascade_checks_the_secret_guard_before_reading() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_emulated_correction_is_not_a_merge() {
-    let srv = FakeServer::start(vec![
-        Step::post("/v1/correct").fixture("correct"),
+    let merge = || {
         Step::get(&memory_path()).json(json!({
             "rid": OLD_RID, "text": "A | B", "created_at": 1_790_000_000.0,
             "metadata_json": {
@@ -3527,18 +3609,28 @@ async fn an_emulated_correction_is_not_a_merge() {
                 "first_mention_at_iso": "y", "kind": "fact", "team": "core",
                 "event_dates": ["2026-09-18"], "sensitive": true,
             },
-        })),
+        }))
+    };
+    let srv = FakeServer::start(vec![
+        merge(),
+        memory("a", json!({})),
+        memory("b", json!({})),
+        Step::post("/v1/correct").fixture("correct"),
+        merge(),
         Step::post("/v1/remember").json(json!({"rid": NEW_RID})),
-        Step::post("/v1/forget").json(json!({"found": true})),
+        forget_step(),
+        forget_step(),
+        forget_step(),
     ]);
     app(&srv)
         .correct(CorrectArgs {
+            cascade: true,
             metadata_merge: Some(obj(json!({"evidence_ids": "kept on request"}))),
             ..correct_args()
         })
         .await
         .unwrap();
-    let md = srv.requests()[2].body["metadata"]
+    let md = srv.requests()[5].body["metadata"]
         .as_object()
         .unwrap()
         .clone();
@@ -3651,7 +3743,7 @@ async fn writes_the_server_cannot_take_are_queued_and_sent_after_the_next_write(
         .unwrap();
     assert_eq!(out["rid"], "b");
     assert_eq!(out["outbox_sent"], 1, "{out}");
-    assert_eq!(out["outbox_dropped"], 1, "{out}");
+    assert_eq!(out["outbox_rejected"]["count"], 1, "{out}");
     assert!(queue.is_empty());
     srv.assert_done();
 }
@@ -4080,5 +4172,106 @@ async fn named_namespaces_go_through_the_aliases() {
     })
     .await
     .unwrap();
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_partial_cascade_correct_is_finished_by_the_retry_it_advises() {
+    let merge = || memory(OLD_RID, json!({"consolidated_from": ["a"]}));
+    let srv = FakeServer::start(vec![
+        merge(),
+        memory("a", json!({})),
+        Step::post("/v1/correct").fixture("correct"),
+        merge(),
+        Step::post("/v1/remember").json(json!({"rid": NEW_RID})),
+        Step::post("/v1/forget").status(500).raw("disk full"),
+        merge(),
+        memory("a", json!({})),
+        forget_step(),
+        forget_step(),
+    ]);
+    let a = app(&srv);
+    let err = a
+        .correct(CorrectArgs {
+            cascade: true,
+            ..correct_args()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 6);
+    let advice = format!("retry forget(\"{OLD_RID}\", cascade=true)");
+    assert!(err.to_string().ends_with(&advice), "{err}");
+    a.forget(ForgetArgs {
+        rid: s(OLD_RID),
+        cascade: true,
+        ..ForgetArgs::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(forgets(&srv), [OLD_RID, OLD_RID, "a"]);
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_queued_correct_of_a_merge_is_set_aside_with_its_text() {
+    let srv = FakeServer::start(vec![
+        Step::post("/v1/correct").status(503).raw("busy"),
+        Step::post("/v1/correct").fixture("correct"),
+        memory("m", json!({"consolidated_from": ["a", "b"]})),
+    ]);
+    let queue = outbox("merge-rejected");
+    let a = app(&srv).with_outbox(Some(queue.clone()));
+    let out = a
+        .correct(CorrectArgs {
+            rid: s("m"),
+            new_text: Some(s("Releases ship on Wednesdays")),
+            ..CorrectArgs::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["queued"], true);
+    let done = a.flush_outbox(FLUSH_BUDGET).await;
+    assert_eq!((done.sent, done.rejected), (0, 1));
+    assert!(queue.is_empty(), "never sent again");
+    let kept: Vec<_> = std::fs::read_dir(queue.rejected_dir())
+        .unwrap()
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("Releases ship on Wednesdays"), "{kept:?}");
+    srv.assert_done();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cascade_keeps_sources_that_are_no_longer_behind_the_merge() {
+    let source = |rid: &str, status: &str, into: Value| {
+        Step::get(&format!("/v1/memory/{rid}")).json(json!({
+            "rid": rid, "text": "t", "metadata_json": {"consolidated_from": ["deep"]},
+            "consolidation_status": status, "consolidated_into": into,
+        }))
+    };
+    let srv = FakeServer::start(vec![
+        memory(
+            "m",
+            json!({"consolidated_from": ["back", "other", "hidden"]}),
+        ),
+        source("back", "active", Value::Null),
+        source("other", "consolidated", json!("m2")),
+        source("hidden", "consolidated", json!("m")),
+        source("deep", "consolidated", json!("hidden")),
+        forget_step(),
+        forget_step(),
+        forget_step(),
+    ]);
+    let out = app(&srv)
+        .forget(ForgetArgs {
+            rid: s("m"),
+            cascade: true,
+            ..ForgetArgs::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["cascaded"], json!(["hidden", "deep"]));
+    assert_eq!(forgets(&srv), ["m", "hidden", "deep"]);
     srv.assert_done();
 }

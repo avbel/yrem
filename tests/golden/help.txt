@@ -20,6 +20,7 @@ EXIT CODES
   4  operation not supported by this server (HTTP 501)
   5  server unavailable or timed out
   6  correct wrote the new memory but could not forget the old one; retry `yrem forget <old_rid>`
+     (with --cascade if the correct had it)
   7  refused: the data looks like a secret. Redact it and retry, or pass --force if it is not a secret
   8  remember or correct queued: the server is unavailable, the write is kept in the local outbox (YREM_OUTBOX_DIR) and sent after the next successful write or session start; do not retry it
 
